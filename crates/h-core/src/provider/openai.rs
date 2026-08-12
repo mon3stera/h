@@ -118,6 +118,10 @@ pub struct OpenAIProviderConfig {
     bearer_token: String,
     model: String,
     reasoning_effort: OpenAIReasoningEffort,
+    /// Stable routing key for prompt caching, when the model supports it.
+    /// Requests sharing a key are routed consistently and, on GPT-5.6 and
+    /// later models, get the more reliable cache matching.
+    prompt_cache_key: Option<String>,
 }
 
 impl OpenAIProviderConfig {
@@ -132,8 +136,30 @@ impl OpenAIProviderConfig {
             bearer_token: bearer_token.into(),
             model: model.into(),
             reasoning_effort: reasoning_effort.into(),
+            prompt_cache_key: None,
         }
     }
+
+    /// Sets the `prompt_cache_key` sent on every request. Callers must gate
+    /// this on [`supports_prompt_cache_key`]; older models and third-party
+    /// gateways reject unknown request fields.
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(key.into());
+        self
+    }
+}
+
+/// Whether the model accepts `prompt_cache_key` in the request. GPT-5.6 and
+/// later model families require it for reliable cache matching; older models
+/// reject the field outright, and OpenAI-compatible gateways do not guarantee
+/// to ignore it.
+pub fn supports_prompt_cache_key(model: &str) -> bool {
+    let Some(rest) = model.strip_prefix("gpt-5.") else {
+        return model.starts_with("gpt-6") || model.starts_with("gpt-7");
+    };
+    let minor = rest.split(['.', '-']).next().and_then(|v| v.parse::<u32>().ok());
+
+    minor.is_some_and(|minor| minor >= 6)
 }
 
 pub struct OpenAIProvider {
@@ -151,6 +177,8 @@ struct ResponseRequest {
     stream: bool,
     reasoning: Reasoning,
     include: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -442,6 +470,7 @@ impl OpenAIProvider {
                 "reasoning.encrypted_content",
                 "web_search_call.action.sources",
             ],
+            prompt_cache_key: self.config.prompt_cache_key.clone(),
         })
     }
 
@@ -1491,6 +1520,53 @@ mod tests {
 
             assert_eq!(provider.thinking_effort(), Some(effective));
         }
+    }
+
+    #[test]
+    fn prompt_cache_key_is_gated_on_the_model_family() {
+        for (model, supported) in [
+            ("gpt-5.6", true),
+            ("gpt-5.6-pro", true),
+            ("gpt-5.7", true),
+            ("gpt-6", true),
+            ("gpt-5.2", false),
+            ("gpt-5", false),
+            ("gpt-4.1", false),
+            ("o3", false),
+            ("deepseek-chat", false),
+        ] {
+            assert_eq!(
+                supports_prompt_cache_key(model),
+                supported,
+                "{model} should be {supported}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_request_sends_the_cache_key_only_when_configured() {
+        let with_key = OpenAIProvider::from_config(
+            OpenAIProviderConfig::new(
+                "https://example.com",
+                "secret",
+                "gpt-5.6-sol",
+                ReasoningEffort::Medium,
+            )
+            .with_prompt_cache_key("h:primary:gpt-5.6:abcd1234"),
+        );
+        let request = with_key.build_request(Vec::new()).unwrap();
+        let value = serde_json::to_value(request).unwrap();
+
+        assert_eq!(value["prompt_cache_key"], "h:primary:gpt-5.6:abcd1234");
+
+        let without_key = provider(ReasoningEffort::Medium);
+        let request = without_key.build_request(Vec::new()).unwrap();
+        let value = serde_json::to_value(request).unwrap();
+
+        assert!(
+            value.get("prompt_cache_key").is_none(),
+            "providers without a key must not send the field"
+        );
     }
 
     #[test]

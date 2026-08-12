@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remains the fallback until the first report and for providers that do not
   surface usage. Because the same snapshot drives the auto-compact check, the
   pre-request threshold is now measured against near-exact counts too.
+- **Prompt cache key for GPT-5.6+**: OpenAI requests now carry a stable
+  `prompt_cache_key` (derived from the profile, model, upstream, and working
+  directory) when the model supports it, so requests sharing the stable
+  system prefix are routed consistently and use GPT-5.6's reliable cache
+  matching. Older models and OpenAI-compatible gateways never receive the
+  field.
 - **`--profile` now scopes `--resume`**: the two flags can be combined, so a
   session archived under a non-default profile can be picked and replayed by
   naming that profile (`h --profile deepseek --resume`). The picker filters by

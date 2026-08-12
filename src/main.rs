@@ -7,7 +7,7 @@ use h_core::{
     interaction::Bridge,
     provider::{
         anthropic::{AnthropicProvider, AnthropicProviderConfig},
-        openai::{OpenAIProvider, OpenAIProviderConfig},
+        openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
     },
 };
 use h_memory::{
@@ -158,15 +158,22 @@ pub(crate) async fn build_agent(
     let mut config = Config::load().await?;
     config.select(profile)?;
     let (provider, provider_name) = match config.profile() {
-        ProfileConfig::OpenAI(openai) => (
-            provider::Client::OpenAI(OpenAIProvider::from_config(OpenAIProviderConfig::new(
+        ProfileConfig::OpenAI(openai) => {
+            let mut openai_config = OpenAIProviderConfig::new(
                 openai.base_url(),
                 openai.bearer_token(),
                 config.model(),
                 config.reasoning_effort(),
-            ))),
-            openai.name().to_owned(),
-        ),
+            );
+            if let Some(key) = prompt_cache_key(&config) {
+                openai_config = openai_config.with_prompt_cache_key(key);
+            }
+
+            (
+                provider::Client::OpenAI(OpenAIProvider::from_config(openai_config)),
+                openai.name().to_owned(),
+            )
+        }
         ProfileConfig::Anthropic(anthropic) => (
             provider::Client::Anthropic(AnthropicProvider::from_config(
                 AnthropicProviderConfig::new(
@@ -264,4 +271,50 @@ pub(crate) async fn build_agent(
     );
 
     Ok((agent, context_window, mcp))
+}
+
+/// A stable routing key for prompt caching, when the selected model supports
+/// it. Stable across `h` runs for the same profile, model, upstream, and
+/// workspace, so requests sharing the stable system prefix keep hitting the
+/// same cache. `None` for models that reject the field.
+fn prompt_cache_key(config: &Config) -> Option<String> {
+    let model = config.model();
+    if !supports_prompt_cache_key(model) {
+        return None;
+    }
+
+    let cwd = std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+
+    Some(format!(
+        "h:{profile}:{model}:{base:016x}:{cwd:016x}",
+        profile = config.profile_id(),
+        base = stable_hash(config.identity().base_url.as_str()),
+        cwd = stable_hash(&cwd),
+    ))
+}
+
+/// FNV-1a 64-bit. Stable across Rust releases (unlike `DefaultHasher`, whose
+/// algorithm is unspecified and may change between versions), which matters
+/// because the cache key must stay identical between `h` builds. Not a
+/// security boundary: it only keeps the workspace path out of the routing key.
+fn stable_hash(value: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_hash_is_deterministic() {
+        assert_eq!(stable_hash("same input"), stable_hash("same input"));
+        assert_ne!(stable_hash("input a"), stable_hash("input b"));
+    }
 }
