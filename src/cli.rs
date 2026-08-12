@@ -29,10 +29,11 @@ pub struct Args {
     #[arg(short, long, value_name = "SESSION_ID", num_args = 0..=1)]
     pub resume: Option<Option<String>>,
 
-    /// Run with this profile instead of the configured default. A resumed
-    /// session must match the current profile's protocol and provider, so the
-    /// flag only applies to new sessions.
-    #[arg(long, value_name = "PROFILE", conflicts_with = "resume", value_parser = non_blank)]
+    /// Run with this profile instead of the configured default. When combined
+    /// with `--resume`, the profile selects whose upstream the archived
+    /// session must match: the picker only offers compatible sessions, and an
+    /// explicit id is refused unless it was archived under a matching one.
+    #[arg(long, value_name = "PROFILE", value_parser = non_blank)]
     pub profile: Option<String>,
 
     /// The subcommand to run; absent means the interactive terminal interface.
@@ -62,14 +63,21 @@ fn non_blank(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-/// The archived sessions the current profile may resume, most recently
+/// The archived sessions the selected profile may resume, most recently
 /// modified first, each carrying how long ago it was touched, plus the total
-/// number of archived sessions before filtering and the current upstream.
-async fn collect_resume_entries() -> anyhow::Result<(Vec<ResumeEntry>, usize, Identity)> {
+/// number of archived sessions before filtering and the selected upstream.
+///
+/// `profile` is the `--profile` override; without one the configured default
+/// stays selected, so the list is always filtered by the profile the resumed
+/// session would actually replay under.
+async fn collect_resume_entries(
+    profile: Option<&str>,
+) -> anyhow::Result<(Vec<ResumeEntry>, usize, Identity)> {
     // One `now` for the whole list, so two rows archived at the same moment
     // cannot disagree about their age.
     let now = Utc::now();
-    let config = Config::load().await?;
+    let mut config = Config::load().await?;
+    config.select(profile)?;
     let current = config.identity();
     let sessions = list_sessions().await?;
     let total = sessions.len();
@@ -127,7 +135,7 @@ pub async fn resolve_session(args: &Args) -> anyhow::Result<Session> {
         Some(None) => {}
     }
 
-    let (entries, total, current) = collect_resume_entries().await?;
+    let (entries, total, current) = collect_resume_entries(args.profile.as_deref()).await?;
 
     if total == 0 {
         tracing::info!(event = "cli.resume.nothing_archived");
@@ -248,11 +256,33 @@ mod tests {
     }
 
     #[test]
-    fn profile_cannot_combine_with_resume() {
-        assert!(
-            Args::try_parse_from(["h", "--profile", "deepseek", "--resume", "01JQ2X"]).is_err()
-        );
-        assert!(Args::try_parse_from(["h", "--profile", "deepseek", "--resume"]).is_err());
+    fn profile_can_combine_with_resume() {
+        let args = parse(&["h", "--profile", "deepseek", "--resume", "01JQ2X"]);
+
+        assert_eq!(args.profile.as_deref(), Some("deepseek"));
+        assert_eq!(args.resume, Some(Some("01JQ2X".to_owned())));
+
+        // A bare `--resume` keeps the picker; the profile just scopes it.
+        let args = parse(&["h", "--profile", "deepseek", "--resume"]);
+
+        assert_eq!(args.profile.as_deref(), Some("deepseek"));
+        assert_eq!(args.resume, Some(None));
+    }
+
+    #[test]
+    fn profile_still_conflicts_with_instruction_resume_combinations() {
+        // `--instruction` remains bound to new sessions even when a profile is
+        // present, so the three-way combination is still rejected.
+        assert!(Args::try_parse_from([
+            "h",
+            "--profile",
+            "deepseek",
+            "--instruction",
+            "You are a focused reviewer.",
+            "--resume",
+            "01JQ2X",
+        ])
+        .is_err());
     }
 
     #[test]

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`--profile` now scopes `--resume`**: the two flags can be combined, so a
+  session archived under a non-default profile can be picked and replayed by
+  naming that profile (`h --profile deepseek --resume`). The picker filters by
+  the selected profile's upstream, and replay is still refused when an explicit
+  id does not match it.
+
 ## [0.4.0] - 2026-08-01
 
 ### Added

@@ -57,7 +57,8 @@ async fn main() -> anyhow::Result<()> {
 
 /// Runs one session to completion. `id` names an archived session to pick up
 /// where it left off; `None` starts a fresh one. `profile` is the `--profile`
-/// override, ignored when resuming because `--profile` and `--resume` conflict.
+/// override; when resuming it selects whose upstream the archived session must
+/// match, so both the picker and the replay validation use it.
 async fn main_loop(
     id: Option<String>,
     profile: Option<&str>,

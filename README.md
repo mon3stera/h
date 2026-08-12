@@ -171,9 +171,15 @@ Choose an archived session to resume:
 h --resume
 ```
 
-The picker only lists sessions recorded under the current profile's protocol
+The picker only lists sessions recorded under the selected profile's protocol
 and provider; sessions from another upstream are hidden, and resuming one by id
-is refused.
+is refused. `--profile` scopes the resume: to pick from or replay a session
+archived under another profile, name it explicitly:
+
+```bash
+h --profile deepseek --resume
+h --profile deepseek --resume <SESSION_ID>
+```
 
 Resume a known session directly:
 
