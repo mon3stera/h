@@ -76,6 +76,16 @@ pub enum AgentViewEvent {
     Err(String),
 }
 
+/// Token usage the provider reported for one completed request. The input
+/// count is the whole context that request carried, so `input_tokens +
+/// output_tokens` is the authoritative context size at the moment the
+/// response finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum ProviderSignal {
     TextDelta(String),
@@ -83,7 +93,12 @@ pub enum ProviderSignal {
     Search(Search),
     ToolCallStarted(ToolCall),
     ToolCallCompleted(ToolCallResult),
-    Completed { reason: CompletedReason },
+    Completed {
+        reason: CompletedReason,
+        /// The exact usage of the finished request, when the provider reports
+        /// one. Absent means the local estimator stays in charge.
+        usage: Option<Usage>,
+    },
     Unsupported,
 }
 

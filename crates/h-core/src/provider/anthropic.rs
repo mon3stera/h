@@ -12,7 +12,7 @@ use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 use crate::{
     config::ReasoningEffort,
     context::{Message, Search, SearchAction, SearchSource, SearchStatus},
-    event::{CompletedReason, ProviderSignal},
+    event::{CompletedReason, ProviderSignal, Usage},
     input::{InputPart, UserInput},
     provider::{Compaction, Identity, Protocol, Provider, ProviderEventStream},
     tool::{ToolCall, ToolDefinition},
@@ -517,11 +517,36 @@ struct EventParser {
     searches: HashMap<String, Value>,
     stop_reason: Option<String>,
     saw_tool_call: bool,
+    /// The request's input tokens, reported at `message_start`. Anthropic
+    /// splits usage across events, so both halves must be joined before the
+    /// completed signal fires. `input_tokens` is the uncached portion only;
+    /// cache reads and writes are reported separately and count as input.
+    input_tokens: Option<u64>,
+    /// The cumulative output tokens of the finished response, reported at
+    /// `message_delta`.
+    output_tokens: Option<u64>,
 }
 
 struct BlockState {
     block: Value,
     input_json: String,
+}
+
+/// The total input of an Anthropic request: `input_tokens` counts only the
+/// uncached portion, while cached reads and cache writes are reported in
+/// their own fields. All three together are what the provider processed.
+fn usage_input_tokens(usage: &Value) -> u64 {
+    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    input.saturating_add(cache_creation).saturating_add(cache_read)
 }
 
 impl EventParser {
@@ -530,6 +555,15 @@ impl EventParser {
             "content_block_start" => self.start(event.fields),
             "content_block_delta" => self.delta(event.fields),
             "content_block_stop" => self.stop(event.fields),
+            "message_start" => {
+                let usage = event
+                    .fields
+                    .get("message")
+                    .and_then(|message| message.get("usage"));
+                self.input_tokens = usage.map(usage_input_tokens);
+
+                Ok(Vec::new())
+            }
             "message_delta" => {
                 self.stop_reason = event
                     .fields
@@ -537,12 +571,24 @@ impl EventParser {
                     .and_then(|delta| delta.get("stop_reason"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                self.output_tokens = event
+                    .fields
+                    .get("usage")
+                    .and_then(|usage| usage.get("output_tokens"))
+                    .and_then(Value::as_u64);
 
                 Ok(Vec::new())
             }
             "message_stop" => {
                 let need_call =
                     self.stop_reason.as_deref() == Some("tool_use") || self.saw_tool_call;
+                let usage = match (self.input_tokens, self.output_tokens) {
+                    (Some(input), Some(output)) => Some(Usage {
+                        input_tokens: input as usize,
+                        output_tokens: output as usize,
+                    }),
+                    _ => None,
+                };
 
                 Ok(vec![ProviderSignal::Completed {
                     reason: if need_call {
@@ -550,6 +596,7 @@ impl EventParser {
                     } else {
                         CompletedReason::Final
                     },
+                    usage,
                 }])
             }
             "error" => {
@@ -1061,6 +1108,65 @@ mod tests {
             signals.as_slice(),
             [ProviderSignal::Completed {
                 reason: CompletedReason::NeedCall,
+                usage: None,
+            }]
+        ));
+    }
+
+    #[test]
+    fn completed_carries_usage_split_across_start_and_delta() {
+        let mut parser = EventParser::default();
+        parser
+            .push(event(
+                "message_start",
+                json!({
+                    "message": {
+                        "usage": {
+                            "input_tokens": 100,
+                            "cache_creation_input_tokens": 20,
+                            "cache_read_input_tokens": 500,
+                        },
+                    },
+                }),
+            ))
+            .unwrap();
+        parser
+            .push(event(
+                "message_delta",
+                json!({
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": { "output_tokens": 42 },
+                }),
+            ))
+            .unwrap();
+
+        let signals = parser.push(event("message_stop", json!({}))).unwrap();
+
+        // The uncached input, cache writes, and cache reads are all input the
+        // provider processed; output arrives separately at message_delta.
+        assert!(matches!(
+            signals.as_slice(),
+            [ProviderSignal::Completed {
+                reason: CompletedReason::Final,
+                usage: Some(Usage {
+                    input_tokens: 620,
+                    output_tokens: 42,
+                }),
+            }]
+        ));
+    }
+
+    #[test]
+    fn missing_usage_leaves_the_completed_signal_without_one() {
+        let mut parser = EventParser::default();
+
+        let signals = parser.push(event("message_stop", json!({}))).unwrap();
+
+        assert!(matches!(
+            signals.as_slice(),
+            [ProviderSignal::Completed {
+                reason: CompletedReason::Final,
+                usage: None,
             }]
         ));
     }

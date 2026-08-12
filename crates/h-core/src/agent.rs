@@ -12,7 +12,7 @@ use crate::{
         Context, DEFAULT_TOOL_SUMMARY_TURN_INTERVAL, Message, SearchStatus, archive_dir,
         built_in_workspace_info,
     },
-    event::{AgentCommand, AgentEvent, AgentViewEvent, CompletedReason, ProviderSignal},
+    event::{AgentCommand, AgentEvent, AgentViewEvent, CompletedReason, ProviderSignal, Usage},
     input::UserInput,
     interaction::Bridge,
     provider::{Provider, ProviderEventStream},
@@ -77,6 +77,9 @@ struct TurnMetrics {
     settled_tokens: Option<usize>,
     request_tokens: Option<RequestTokens>,
     total_tokens: Option<usize>,
+    /// The provider-reported usage of the in-flight request, replacing the
+    /// local estimates when the request settles.
+    usage: Option<Usage>,
 }
 
 struct RequestTokens {
@@ -132,6 +135,12 @@ impl TurnMetrics {
         }
     }
 
+    /// Carries the provider's exact usage of the in-flight request into its
+    /// settlement, replacing the locally estimated request and output counts.
+    fn set_usage(&mut self, usage: Option<Usage>) {
+        self.usage = usage;
+    }
+
     fn finish_request(&mut self) {
         let total = self.total_tokens;
 
@@ -139,7 +148,12 @@ impl TurnMetrics {
             return;
         }
 
-        self.settled_tokens = total;
+        self.settled_tokens = match self.usage.take() {
+            Some(usage) => self.settled_tokens.map(|settled| {
+                settled.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens)
+            }),
+            None => total,
+        };
         self.total_tokens = self.settled_tokens;
     }
 
@@ -222,6 +236,14 @@ pub enum NextTurn {
     Stop,
 }
 
+/// The provider's exact measurement of the context at the moment its last
+/// response finished. `messages` is the provider projection length that count
+/// was measured at; anything appended since is estimated locally on top.
+struct AuthoritativeSnapshot {
+    tokens: usize,
+    messages: usize,
+}
+
 pub struct Agent<P> {
     event_bus: EventBus<AgentEvent>,
     view_bus: EventBus<AgentViewEvent>,
@@ -233,6 +255,10 @@ pub struct Agent<P> {
     compact_available: bool,
     tool_summary_turn_interval: NonZeroUsize,
     archive_dir: PathBuf,
+    /// The most recent provider-reported context size, when one exists. `None`
+    /// means the context has no measured base yet (or it was invalidated by a
+    /// compaction) and all counts come from the local estimator.
+    authoritative: Option<AuthoritativeSnapshot>,
 }
 
 impl<P> Agent<P>
@@ -255,6 +281,7 @@ where
             tool_summary_turn_interval: NonZeroUsize::new(DEFAULT_TOOL_SUMMARY_TURN_INTERVAL)
                 .expect("the default tool summary interval is non-zero"),
             archive_dir: archive_dir(),
+            authoritative: None,
         }
     }
 
@@ -473,9 +500,43 @@ where
         }
     }
 
+    /// The current context size: the provider's last exact measurement plus a
+    /// local estimate of everything appended since. Without a measurement the
+    /// whole context is estimated locally, which is also the fallback when the
+    /// tail cannot be counted.
     fn count_context_tokens(&self) -> Option<usize> {
         let messages = self.context.provider_messages_with_buf();
-        self.estimate_request_tokens(&messages)
+        match &self.authoritative {
+            Some(snapshot) if messages.len() >= snapshot.messages => {
+                let tail = &messages[snapshot.messages..];
+                match self.provider.estimate_output_tokens(tail) {
+                    // Output estimation serializes content without tool
+                    // schemas, so it measures only what the base missed.
+                    Ok(Some(delta)) => Some(snapshot.tokens.saturating_add(delta)),
+                    _ => self.estimate_request_tokens(&messages),
+                }
+            }
+            _ => self.estimate_request_tokens(&messages),
+        }
+    }
+
+    /// Records the provider's exact context size at the current projection
+    /// length, so later counts measure only the messages appended after it.
+    fn set_authoritative(&mut self, tokens: usize) {
+        let messages = self.context.provider_messages().len();
+        self.authoritative = Some(AuthoritativeSnapshot { tokens, messages });
+
+        tracing::info!(
+            event = "context.usage.authoritative",
+            tokens,
+            messages,
+        );
+    }
+
+    /// Drops the measured base when the projection below it changes shape
+    /// (compaction), so counts do not keep charging for content that is gone.
+    fn clear_authoritative(&mut self) {
+        self.authoritative = None;
     }
 
     fn refresh_output_tokens(&self, metrics: &mut TurnMetrics) {
@@ -542,6 +603,9 @@ where
         let total_tokens = compaction.total_tokens();
 
         self.context.apply_compaction(compaction);
+        // The projection below the measured base was replaced, so the base no
+        // longer describes the current context; fall back to local estimates.
+        self.clear_authoritative();
         Ok(CompactOutcome::Applied { total_tokens })
     }
 
@@ -559,6 +623,10 @@ where
         }
 
         let tools_compacted = self.context.compact_tool_outputs(&self.tool);
+        if tools_compacted {
+            // Frozen outputs shrank the projection below the measured base.
+            self.clear_authoritative();
+        }
         let after_tool_compaction = self.count_context_tokens();
         self.context.set_token_count(after_tool_compaction);
 
@@ -801,14 +869,23 @@ where
 
                 self.prepare_provider_context(metrics, cancellation).await;
             }
-            ProviderSignal::Completed { reason } => {
+            ProviderSignal::Completed { reason, usage } => {
                 self.refresh_output_tokens(metrics);
+                metrics.set_usage(*usage);
                 metrics.finish_request();
                 metrics.completion_reason = match reason {
                     CompletedReason::NeedCall => "needs_tool_call",
                     CompletedReason::Final => "final",
                 };
                 self.merge_text_delta();
+
+                if let Some(usage) = usage {
+                    // The provider just measured this exact context. Anchor the
+                    // display and the archived count to it; only messages
+                    // appended after this point are estimated locally.
+                    self.set_authoritative(usage.input_tokens.saturating_add(usage.output_tokens));
+                    self.refresh_token_count(metrics.total_tokens);
+                }
 
                 if !self
                     .execute_response_batch(batch, metrics, cancellation)
@@ -1020,6 +1097,7 @@ where
     async fn start_session(&mut self) -> anyhow::Result<()> {
         self.archive().await?;
         self.context.start_session();
+        self.clear_authoritative();
         self.turn = NextTurn::Continue;
 
         self.view_bus.broadcast(AgentViewEvent::SessionStarted);
@@ -1072,6 +1150,8 @@ where
         }
 
         self.context = context;
+        // The resumed context predates any usage report in this process.
+        self.clear_authoritative();
         Ok(self)
     }
 
@@ -1439,7 +1519,20 @@ mod tests {
     }
 
     fn completed(reason: CompletedReason) -> ProviderSignal {
-        ProviderSignal::Completed { reason }
+        ProviderSignal::Completed {
+            reason,
+            usage: None,
+        }
+    }
+
+    fn completed_with_usage(input_tokens: usize, output_tokens: usize) -> ProviderSignal {
+        ProviderSignal::Completed {
+            reason: CompletedReason::Final,
+            usage: Some(Usage {
+                input_tokens,
+                output_tokens,
+            }),
+        }
     }
 
     /// A provider that can say which upstream it addresses, for resume
@@ -3258,6 +3351,67 @@ mod tests {
             });
 
         assert_eq!(last_usage, Some((Some(30), Some(36))));
+    }
+
+    #[tokio::test]
+    async fn provider_reported_usage_anchors_context_and_turn_totals() {
+        let mut agent = Agent::new(SignalProvider::new(
+            [
+                vec![
+                    ProviderSignal::TextDelta("one".to_owned()),
+                    completed_with_usage(50, 4),
+                ],
+                vec![
+                    ProviderSignal::TextDelta("two".to_owned()),
+                    completed_with_usage(60, 5),
+                ],
+            ],
+            text_bytes,
+        ));
+        let mut events = agent.subscribe_view();
+
+        agent
+            .continue_turn("first ask", cancellation())
+            .await
+            .unwrap();
+        agent
+            .continue_turn("second ask", cancellation())
+            .await
+            .unwrap();
+
+        let usages = drain(&mut events)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentViewEvent::TokenUsage { context, turn } => Some((context, turn)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        // The first settle replaces the local estimates with the provider's
+        // exact count (input 50 + output 4 = context 54, turn total 54).
+        assert!(
+            usages.contains(&(Some(54), Some(54))),
+            "the first settle uses the reported usage: {usages:?}"
+        );
+        // While the second request streams, the display rides on the measured
+        // base (54) plus the locally estimated tail ("two" = 3 bytes), while
+        // the turn total stays a local estimate until the report arrives.
+        assert!(
+            usages.contains(&(Some(57), Some(33))),
+            "the streaming tail is estimated on top of the measured base: {usages:?}"
+        );
+        // The second settle re-anchors: context 60 + 5; its turn total is
+        // that request's authoritative total (each continue_turn has its own
+        // metrics, so totals do not accumulate across calls).
+        assert!(
+            usages.contains(&(Some(65), Some(65))),
+            "the second settle replaces the local tail with the new report: {usages:?}"
+        );
+        assert_eq!(
+            agent.context.token_count(),
+            Some(65),
+            "the archived count keeps the last authoritative size"
+        );
     }
 
     #[tokio::test]

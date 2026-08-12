@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Exact context counts from provider usage**: the context indicator and the
+  archived token count now use the token usage the provider reports at the
+  end of each request (`input_tokens` + `output_tokens`), instead of a local
+  estimate of the serialized request. Messages appended after a report are
+  estimated locally on top of the measured base, and the local estimator
+  remains the fallback until the first report and for providers that do not
+  surface usage. Because the same snapshot drives the auto-compact check, the
+  pre-request threshold is now measured against near-exact counts too.
+- **`--profile` now scopes `--resume`**: the two flags can be combined, so a
+  session archived under a non-default profile can be picked and replayed by
+  naming that profile (`h --profile deepseek --resume`). The picker filters by
+  the selected profile's upstream, and replay is still refused when an explicit
+  id does not match it.
+
 - **`--profile` now scopes `--resume`**: the two flags can be combined, so a
   session archived under a non-default profile can be picked and replayed by
   naming that profile (`h --profile deepseek --resume`). The picker filters by

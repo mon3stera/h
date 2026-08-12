@@ -104,6 +104,7 @@ mod tests {
                     ProviderSignal::TextDelta("I will inspect the tools.".to_owned()),
                     ProviderSignal::Completed {
                         reason: CompletedReason::NeedCall,
+                        usage: None,
                     },
                 ]
             } else {
@@ -112,6 +113,7 @@ mod tests {
                     ProviderSignal::TextDelta("tools are ...".to_owned()),
                     ProviderSignal::Completed {
                         reason: CompletedReason::Final,
+                        usage: None,
                     },
                 ]
             };

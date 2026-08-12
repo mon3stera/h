@@ -563,7 +563,7 @@ mod tests {
             ProviderSignal::TextDelta("hello from the fake".to_owned()),
             ProviderSignal::Completed {
                 reason: CompletedReason::Final,
-            },
+                    usage: None,            },
         ]]);
 
         manager
@@ -624,13 +624,13 @@ mod tests {
                 )),
                 ProviderSignal::Completed {
                     reason: CompletedReason::NeedCall,
-                },
+                        usage: None,                },
             ],
             vec![
                 ProviderSignal::TextDelta("the user picked first".to_owned()),
                 ProviderSignal::Completed {
                     reason: CompletedReason::Final,
-                },
+                        usage: None,                },
             ],
         ]);
 
@@ -680,7 +680,7 @@ mod tests {
             ProviderSignal::TextDelta("one turn".to_owned()),
             ProviderSignal::Completed {
                 reason: CompletedReason::Final,
-            },
+                    usage: None,            },
         ]]);
 
         manager
@@ -734,7 +734,7 @@ mod tests {
             ProviderSignal::TextDelta("the answer".to_owned()),
             ProviderSignal::Completed {
                 reason: CompletedReason::Final,
-            },
+                    usage: None,            },
         ]]);
 
         manager
@@ -791,7 +791,7 @@ mod tests {
             )),
             ProviderSignal::Completed {
                 reason: CompletedReason::NeedCall,
-            },
+                    usage: None,            },
         ]]);
 
         manager

@@ -22,7 +22,7 @@ use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 use crate::{
     config::ReasoningEffort,
     context::{Message, Search, SearchAction, SearchSource, SearchStatus},
-    event::{CompletedReason, ProviderSignal},
+    event::{CompletedReason, ProviderSignal, Usage},
     input::{InputPart, UserInput},
     provider::{Compaction, Identity, Protocol, Provider, ProviderEventStream},
     tool::{ToolCall, ToolCallResult, ToolDefinition},
@@ -236,6 +236,10 @@ impl OpenAIProvider {
                     .output
                     .iter()
                     .any(|item| matches!(item, OutputItem::FunctionCall(_)));
+                let usage = completed.response.usage.as_ref().map(|usage| Usage {
+                    input_tokens: usage.input_tokens as usize,
+                    output_tokens: usage.output_tokens as usize,
+                });
                 tracing::info!(
                     event = "provider.response.completed",
                     provider = "openai",
@@ -244,6 +248,8 @@ impl OpenAIProvider {
                     } else {
                         "final"
                     },
+                    input_tokens = usage.map(|usage| usage.input_tokens),
+                    output_tokens = usage.map(|usage| usage.output_tokens),
                 );
 
                 Ok(ProviderSignal::Completed {
@@ -252,6 +258,7 @@ impl OpenAIProvider {
                     } else {
                         CompletedReason::Final
                     },
+                    usage,
                 })
             }
             ResponseStreamEvent::ResponseFailed(failed) => {
@@ -1765,6 +1772,68 @@ mod tests {
                 if query == "Rust async runtimes"
                     && sources.iter().map(SearchSource::url).collect::<Vec<_>>()
                         == ["https://tokio.rs", "https://async.rs"]
+        ));
+    }
+
+    #[test]
+    fn completed_events_carry_the_reported_usage() {
+        let event = serde_json::from_value::<ResponseStreamEvent>(json!({
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
+                "id": "resp-1",
+                "object": "response",
+                "created_at": 0,
+                "model": "test-model",
+                "status": "completed",
+                "output": [],
+                "usage": {
+                    "input_tokens": 1234,
+                    "input_tokens_details": { "cached_tokens": 0 },
+                    "output_tokens": 56,
+                    "output_tokens_details": { "reasoning_tokens": 0 },
+                    "total_tokens": 1290
+                }
+            }
+        }))
+        .unwrap();
+        let signal = OpenAIProvider::signal(event).unwrap();
+
+        assert!(matches!(
+            signal,
+            ProviderSignal::Completed {
+                reason: CompletedReason::Final,
+                usage: Some(Usage {
+                    input_tokens: 1234,
+                    output_tokens: 56,
+                }),
+            }
+        ));
+    }
+
+    #[test]
+    fn completed_events_without_usage_leave_the_signal_without_one() {
+        let event = serde_json::from_value::<ResponseStreamEvent>(json!({
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
+                "id": "resp-1",
+                "object": "response",
+                "created_at": 0,
+                "model": "test-model",
+                "status": "completed",
+                "output": [],
+            }
+        }))
+        .unwrap();
+        let signal = OpenAIProvider::signal(event).unwrap();
+
+        assert!(matches!(
+            signal,
+            ProviderSignal::Completed {
+                reason: CompletedReason::Final,
+                usage: None,
+            }
         ));
     }
 
