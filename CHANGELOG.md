@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Dedicated compaction model**: profiles may set `compact_model` so context
+  compaction runs on a different model (typically a cheaper or faster one)
+  instead of always using the conversation `model`; it falls back to `model`
+  when unset. Both the OpenAI native compact endpoint and the model-based
+  fallback, and the Anthropic summary request, run on the compact model.
+
 ### Changed
+
+- **Unlimited turn rounds**: a turn no longer stops after 100 provider
+  requests; long agentic runs with many tool calls can continue as long as
+  they make progress. The previous runaway backstop is removed.
+- **Hundredths-precision cache hit rate**: the status-line cache statistic
+  shows two decimals when the rate is fractional (`99.15%`), while whole
+  rates stay compact (`87%`).
+- **Archived session totals**: the session-wide token totals (input, output,
+  cache reads, cache writes) are archived with the session and restored on
+  resume, so the cache statistic picks up where the session left off instead
+  of resetting.
 
 - **Exact context counts from provider usage**: the context indicator and the
   archived token count now use the token usage the provider reports at the
@@ -23,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   system prefix are routed consistently and use GPT-5.6's reliable cache
   matching. Older models and OpenAI-compatible gateways never receive the
   field.
+- **Cache observability**: provider-reported cache reads (`cached_tokens`)
+  and writes (`cache_write_tokens`) are now recorded per request and summed
+  over the session. The status line shows the session cache hit rate plus
+  total input, output, and written tokens in the bottom-right corner, next to
+  the context indicator. OpenAI's write count is recovered from the raw
+  stream event because the SDK type does not model it; Anthropic's
+  `cache_read_input_tokens` / `cache_creation_input_tokens` map onto the same
+  fields.
 - **`--profile` now scopes `--resume`**: the two flags can be combined, so a
   session archived under a non-default profile can be picked and replayed by
   naming that profile (`h --profile deepseek --resume`). The picker filters by

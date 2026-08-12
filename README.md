@@ -93,6 +93,11 @@ and endpoint. `context_window` and `auto_compact_token_limit` are optional
 globally and per profile; a profile's values win, then the global ones, then
 the defaults (`258000` / `220000`).
 
+`compact_model` is optional per profile. When set, context compaction runs on
+that model instead of `model` — useful to point the summarization step at a
+cheaper or faster model while the conversation itself stays on `model`. It
+falls back to `model` when unset.
+
 Anthropic-compatible endpoints use `type = "anthropic"`. Set `base_url` to the
 prefix before `/v1/messages`:
 

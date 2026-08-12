@@ -34,15 +34,6 @@ const STREAM_MAX_ATTEMPTS: u32 = 4;
 
 const STREAM_RETRY_BASE_DELAY: Duration = Duration::from_millis(150);
 
-/// Provider requests a single turn may take before it is called runaway.
-///
-/// A turn legitimately spans one request per tool call, and real ones have been
-/// seen to reach the low twenties. This is not a budget but a backstop: a
-/// provider that keeps asking for tool rounds without ever settling would
-/// otherwise loop forever, and every round leaves another event on an unbounded
-/// bus.
-const MAX_TURN_ROUNDS: usize = 100;
-
 const INTERRUPTED_BY_USER: &str = "interrupted by user";
 
 /// The wait after a failed attempt, doubling each time: 150ms, 300ms, 600ms.
@@ -520,6 +511,20 @@ where
         }
     }
 
+    /// Folds one reported request into the session totals and broadcasts the
+    /// running session-wide accounting to the view.
+    fn broadcast_session_usage(&mut self, usage: Usage) {
+        self.context.add_session_usage(usage);
+        let totals = self.context.session_totals();
+
+        self.view_bus.broadcast(AgentViewEvent::SessionUsage {
+            input_tokens: totals.input_tokens,
+            output_tokens: totals.output_tokens,
+            cached_tokens: totals.cached_tokens,
+            cache_write_tokens: totals.cache_write_tokens,
+        });
+    }
+
     /// Records the provider's exact context size at the current projection
     /// length, so later counts measure only the messages appended after it.
     fn set_authoritative(&mut self, tokens: usize) {
@@ -885,6 +890,7 @@ where
                     // appended after this point are estimated locally.
                     self.set_authoritative(usage.input_tokens.saturating_add(usage.output_tokens));
                     self.refresh_token_count(metrics.total_tokens);
+                    self.broadcast_session_usage(*usage);
                 }
 
                 if !self
@@ -1006,23 +1012,6 @@ where
         loop {
             if matches!(self.turn, NextTurn::Stop) {
                 return Ok(metrics);
-            }
-
-            if metrics.provider_requests >= MAX_TURN_ROUNDS {
-                let message = format!(
-                    "stopped after {MAX_TURN_ROUNDS} provider requests without a final answer"
-                );
-
-                tracing::error!(
-                    event = "agent.turn.runaway",
-                    error_class = "turn_round_limit",
-                    provider_request_count = metrics.provider_requests,
-                    tool_call_count = metrics.tool_call_count,
-                );
-                self.view_bus
-                    .broadcast(AgentViewEvent::Err(message.clone()));
-
-                anyhow::bail!(message);
             }
 
             self.next_turn(&mut metrics, cancellation).await?
@@ -1150,7 +1139,9 @@ where
         }
 
         self.context = context;
-        // The resumed context predates any usage report in this process.
+        // The resumed context predates any usage report in this process. The
+        // session totals ride along in the archive, so the cache statistic
+        // picks up where the session left off.
         self.clear_authoritative();
         Ok(self)
     }
@@ -1162,6 +1153,16 @@ where
     /// so each assistant message arrives as a single delta. `System` messages
     /// stay hidden, exactly as they were while live.
     pub fn rebroadcast_all_view(&self) {
+        let totals = self.context.session_totals();
+        if totals.input_tokens > 0 {
+            self.view_bus.broadcast(AgentViewEvent::SessionUsage {
+                input_tokens: totals.input_tokens,
+                output_tokens: totals.output_tokens,
+                cached_tokens: totals.cached_tokens,
+                cache_write_tokens: totals.cache_write_tokens,
+            });
+        }
+
         let histories = self.context.histories();
 
         // A tool call and the result answering it are separate messages; index
@@ -1487,7 +1488,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        context::{Search, SearchAction, SearchView},
+        context::{Search, SearchAction, SearchView, SessionTotals},
         provider::{Compaction, Identity, Protocol},
         tool::{
             FileBufferStore, ReadFileTool, Summary, ToolCall, ToolCallStatus, ToolDefinition,
@@ -1526,11 +1527,22 @@ mod tests {
     }
 
     fn completed_with_usage(input_tokens: usize, output_tokens: usize) -> ProviderSignal {
+        completed_with_full_usage(input_tokens, output_tokens, None, None)
+    }
+
+    fn completed_with_full_usage(
+        input_tokens: usize,
+        output_tokens: usize,
+        cached_tokens: Option<usize>,
+        cache_write_tokens: Option<usize>,
+    ) -> ProviderSignal {
         ProviderSignal::Completed {
             reason: CompletedReason::Final,
             usage: Some(Usage {
                 input_tokens,
                 output_tokens,
+                cached_tokens,
+                cache_write_tokens,
             }),
         }
     }
@@ -2340,6 +2352,58 @@ mod tests {
         assert_eq!(resumed.context.prompts(), ["hello"]);
     }
 
+    /// The cache statistic rides along in the archive, so a resumed session
+    /// shows the running totals instead of starting from zero.
+    #[tokio::test]
+    async fn session_totals_survive_archive_and_resume() {
+        let archive = TempArchive::new();
+        let mut agent = Agent::new(IdentifiedProvider {
+            identity: identified(Protocol::Anthropic, "https://api.deepseek.com/anthropic"),
+        });
+        agent.with_archive_dir(&archive.path);
+        *agent.context.histories_mut() = vec![Message::User("hello".into())];
+        agent.context.add_session_usage(Usage {
+            input_tokens: 100_000,
+            output_tokens: 2_000,
+            cached_tokens: Some(87_000),
+            cache_write_tokens: Some(1_200),
+        });
+        agent.archive().await.unwrap();
+        let id = agent.context.id();
+
+        let mut resumed = Agent::new(IdentifiedProvider {
+            identity: identified(Protocol::Anthropic, "https://api.deepseek.com/anthropic"),
+        });
+        resumed.with_archive_dir(&archive.path);
+        resumed.resume(&id).await.unwrap();
+
+        assert_eq!(
+            resumed.context.session_totals(),
+            SessionTotals {
+                input_tokens: 100_000,
+                output_tokens: 2_000,
+                cached_tokens: 87_000,
+                cache_write_tokens: 1_200,
+            }
+        );
+
+        // The view replay carries the totals, so the cache statistic is
+        // visible immediately instead of waiting for the next request.
+        let mut events = resumed.subscribe_view();
+        resumed.rebroadcast_all_view();
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event,
+                AgentViewEvent::SessionUsage {
+                    input_tokens: 100_000,
+                    cached_tokens: 87_000,
+                    ..
+                }
+            )),
+            "the resumed session replays its archived totals"
+        );
+    }
+
     #[tokio::test]
     async fn resume_rejects_an_archive_from_another_protocol() {
         let archive = TempArchive::new();
@@ -3074,62 +3138,6 @@ mod tests {
         ));
     }
 
-    /// Asks for another tool round forever. Safe to run only because the round
-    /// cap stops it; without one this hangs and grows without bound.
-    struct RunawayProvider;
-
-    #[async_trait::async_trait]
-    impl Provider for RunawayProvider {
-        fn model(&self) -> &str {
-            "runaway-model"
-        }
-
-        fn thinking_effort(&self) -> Option<&str> {
-            None
-        }
-
-        fn define_tools(&mut self, _specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
-            Ok(Box::pin(stream::once(async {
-                Ok(completed(CompletedReason::NeedCall))
-            })))
-        }
-    }
-
-    #[tokio::test]
-    async fn a_turn_that_never_settles_is_cut_off() {
-        let mut agent = Agent::new(RunawayProvider);
-        let mut events = agent.subscribe_view();
-
-        let error = agent
-            .continue_turn("ask something", cancellation())
-            .await
-            .unwrap_err();
-
-        assert!(
-            error.to_string().contains("without a final answer"),
-            "the reason has to reach the caller: {error}"
-        );
-
-        let seen = drain(&mut events);
-
-        assert!(
-            seen.iter().any(|event| matches!(
-                event,
-                AgentViewEvent::Err(message) if message.contains("without a final answer")
-            )),
-            "and the screen, so the user is not left guessing"
-        );
-        assert!(
-            seen.iter()
-                .any(|event| matches!(event, AgentViewEvent::TurnFinished { completed: false })),
-            "a cut-off turn is not a finished one"
-        );
-    }
-
     #[tokio::test]
     async fn a_turn_that_reaches_a_final_answer_reports_it_completed() {
         let mut agent = Agent::new(ScriptedProvider::new([CompletedReason::Final]));
@@ -3412,6 +3420,51 @@ mod tests {
             Some(65),
             "the archived count keeps the last authoritative size"
         );
+    }
+
+    #[tokio::test]
+    async fn session_usage_aggregates_cache_reads_and_writes() {
+        let mut agent = Agent::new(SignalProvider::new(
+            [
+                vec![completed_with_full_usage(50, 4, Some(40), Some(30))],
+                vec![completed_with_full_usage(60, 5, Some(50), Some(10))],
+            ],
+            text_bytes,
+        ));
+        let mut events = agent.subscribe_view();
+
+        agent
+            .continue_turn("first ask", cancellation())
+            .await
+            .unwrap();
+        agent
+            .continue_turn("second ask", cancellation())
+            .await
+            .unwrap();
+
+        let totals = drain(&mut events)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentViewEvent::SessionUsage {
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                    cache_write_tokens,
+                } => Some((
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                    cache_write_tokens,
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        // After the first request the totals equal that request; the second
+        // request accumulates on top: input 50+60, output 4+5, reads 40+50,
+        // writes 30+10.
+        assert_eq!(totals.first(), Some(&(50, 4, 40, 30)));
+        assert_eq!(totals.last(), Some(&(110, 9, 90, 40)));
     }
 
     #[tokio::test]

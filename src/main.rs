@@ -168,24 +168,32 @@ pub(crate) async fn build_agent(
             if let Some(key) = prompt_cache_key(&config) {
                 openai_config = openai_config.with_prompt_cache_key(key);
             }
+            if let Some(compact_model) = config.compact_model() {
+                openai_config = openai_config.with_compact_model(compact_model);
+            }
 
             (
                 provider::Client::OpenAI(OpenAIProvider::from_config(openai_config)),
                 openai.name().to_owned(),
             )
         }
-        ProfileConfig::Anthropic(anthropic) => (
-            provider::Client::Anthropic(AnthropicProvider::from_config(
-                AnthropicProviderConfig::new(
-                    anthropic.base_url(),
-                    anthropic.api_key().map(str::to_owned),
-                    anthropic.auth_token().map(str::to_owned),
-                    config.model(),
-                    config.reasoning_effort(),
-                ),
-            )?),
-            anthropic.name().to_owned(),
-        ),
+        ProfileConfig::Anthropic(anthropic) => {
+            let mut anthropic_config = AnthropicProviderConfig::new(
+                anthropic.base_url(),
+                anthropic.api_key().map(str::to_owned),
+                anthropic.auth_token().map(str::to_owned),
+                config.model(),
+                config.reasoning_effort(),
+            );
+            if let Some(compact_model) = config.compact_model() {
+                anthropic_config = anthropic_config.with_compact_model(compact_model);
+            }
+
+            (
+                provider::Client::Anthropic(AnthropicProvider::from_config(anthropic_config)?),
+                anthropic.name().to_owned(),
+            )
+        }
     };
     let (context_window, auto_compact_token_limit, tool_summary_turn_interval, mcp_config) = (
         config.context_window(),
@@ -199,6 +207,7 @@ pub(crate) async fn build_agent(
         profile_id = config.profile_id(),
         profile_name = provider_name,
         model = config.model(),
+        compact_model = config.compact_model(),
         context_window,
         auto_compact_token_limit,
         tool_summary_turn_interval = tool_summary_turn_interval.get(),

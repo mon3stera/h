@@ -771,6 +771,51 @@ impl App {
 
         spans.push(Span::styled(")", muted));
 
+        spans.extend(self.cache_spans());
+
+        spans
+    }
+
+    /// The session cache statistic: hit rate plus total input, output, and
+    /// cache writes, all from provider-reported usage. Hidden until the first
+    /// request settles with usage.
+    fn cache_spans(&self) -> Vec<Span<'static>> {
+        let total = self.state.session_input_tokens;
+        if total == 0 {
+            return Vec::new();
+        }
+
+        let muted = Style::default().fg(Color::DarkGray);
+        let hits = self.state.session_cached_tokens;
+        // Hundredths of a percent; whole rates stay compact (`87%`), fractional
+        // ones keep both decimals (`99.15%`).
+        let basis_points = hits.saturating_mul(10_000) / total;
+        let percent = if basis_points.is_multiple_of(100) {
+            format!("{}%", basis_points / 100)
+        } else {
+            format!("{}.{:02}%", basis_points / 100, basis_points % 100)
+        };
+        let mut spans = vec![Span::styled(" · cache ", muted)];
+
+        spans.push(Span::styled(percent, Style::default().fg(Color::Cyan)));
+        spans.push(Span::styled(
+            format!(
+                " · {} in · {} out",
+                format_tokens(self.state.session_input_tokens),
+                format_tokens(self.state.session_output_tokens),
+            ),
+            muted,
+        ));
+        if self.state.session_cache_write_tokens > 0 {
+            spans.push(Span::styled(
+                format!(
+                    " · {} written",
+                    format_tokens(self.state.session_cache_write_tokens)
+                ),
+                muted,
+            ));
+        }
+
         spans
     }
 
@@ -1588,6 +1633,63 @@ mod tests {
                 row.ends_with("context 2.4K/200K ([██████████] 98.8% left)")
             }),
             "the status belongs on the bottom row: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_line_shows_the_session_cache_statistic_on_the_right() {
+        let (mut app, mut terminal) = app_with_size(100, 8);
+
+        app.handle_agent_event(AgentViewEvent::SessionUsage {
+            input_tokens: 100_000,
+            output_tokens: 2_000,
+            cached_tokens: 87_000,
+            cache_write_tokens: 1_200,
+        });
+
+        let rows = drawn(&mut app, &mut terminal);
+
+        assert!(
+            rows.last().is_some_and(|row| {
+                row.contains("cache 87%") && row.contains("100K in") && row.contains("2K out")
+            }),
+            "the cache statistic belongs on the bottom row: {rows:?}"
+        );
+        assert!(
+            rows.last().is_some_and(|row| row.contains("1.2K written")),
+            "cache writes are shown when the provider reports them: {rows:?}"
+        );
+
+        // A session with no reported usage hides the segment entirely.
+        let (mut app, mut terminal) = app_with_size(100, 8);
+        let rows = drawn(&mut app, &mut terminal);
+
+        assert!(
+            !rows.last().is_some_and(|row| row.contains("cache")),
+            "no usage means no cache statistic: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_cache_hit_rate_keeps_hundredths_when_fractional() {
+        let (mut app, mut terminal) = app_with_size(100, 8);
+
+        app.handle_agent_event(AgentViewEvent::SessionUsage {
+            input_tokens: 100_000,
+            output_tokens: 2_000,
+            cached_tokens: 99_150,
+            cache_write_tokens: 0,
+        });
+
+        let rows = drawn(&mut app, &mut terminal);
+
+        assert!(
+            rows.last().is_some_and(|row| row.contains("cache 99.15%")),
+            "a fractional hit rate keeps both decimals: {rows:?}"
+        );
+        assert!(
+            rows.last().is_some_and(|row| !row.contains("cache 99.1%")),
+            "a two-digit fraction is not truncated to one decimal: {rows:?}"
         );
     }
 

@@ -59,6 +59,15 @@ pub enum AgentViewEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         turn: Option<usize>,
     },
+    /// Session-wide token accounting summed over every provider-reported
+    /// request, broadcast each time a request settles. Lets the UI show the
+    /// session's cache hit rate and total spend.
+    SessionUsage {
+        input_tokens: usize,
+        output_tokens: usize,
+        cached_tokens: usize,
+        cache_write_tokens: usize,
+    },
     /// The previous context was archived and replaced by a fresh session.
     SessionStarted,
     /// A slash command finished, whether successfully or with an error already
@@ -84,6 +93,13 @@ pub enum AgentViewEvent {
 pub struct Usage {
     pub input_tokens: usize,
     pub output_tokens: usize,
+    /// Input tokens served from the prompt cache (reads), when reported.
+    /// OpenAI reports these for every request; Anthropic only when caching is
+    /// in play.
+    pub cached_tokens: Option<usize>,
+    /// Input tokens written to the prompt cache, when reported. GPT-5.6 and
+    /// later bill these at a premium, so they matter for cost.
+    pub cache_write_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone)]

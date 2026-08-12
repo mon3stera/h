@@ -25,6 +25,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    event::Usage,
     input::UserInput,
     provider::{Compaction, Identity},
     tool::{Summary, ToolRegistry},
@@ -422,6 +423,31 @@ pub enum Message {
     },
 }
 
+/// Session-wide token accounting, summed over every request whose usage the
+/// provider reported. Feeds the cache hit rate and spend the UI shows, and is
+/// archived with the session so a resume keeps the running totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTotals {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub cached_tokens: usize,
+    pub cache_write_tokens: usize,
+}
+
+impl SessionTotals {
+    /// Folds one reported request's usage into the running totals.
+    pub fn add(&mut self, usage: Usage) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.cached_tokens = self
+            .cached_tokens
+            .saturating_add(usage.cached_tokens.unwrap_or(0));
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(usage.cache_write_tokens.unwrap_or(0));
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Context {
     id: String,
@@ -432,6 +458,10 @@ pub struct Context {
     token_count: Option<usize>,
     #[serde(default)]
     tool_compaction: ToolCompaction,
+    /// Session-wide provider-reported token totals, archived with the session
+    /// so a resume keeps the cache statistic and spend visible.
+    #[serde(default)]
+    session_totals: SessionTotals,
     /// The upstream this conversation belongs to, recorded so a resumed
     /// session can be matched to the profile that archived it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,6 +491,11 @@ struct PersistHistories {
     token_count: Option<usize>,
     #[serde(default)]
     tool_compaction: ToolCompaction,
+    /// Session-wide token totals, restored on resume so the cache statistic
+    /// survives an archive round-trip. Absent in archives written before the
+    /// totals were tracked; those resume with zeroed totals.
+    #[serde(default)]
+    session_totals: SessionTotals,
     /// The upstream that recorded this session; absent only for archives
     /// written before identity tracking existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -572,6 +607,7 @@ impl Context {
             histories: Vec::new(),
             token_count: None,
             tool_compaction: ToolCompaction::default(),
+            session_totals: SessionTotals::default(),
             identity: None,
         }
     }
@@ -615,6 +651,17 @@ impl Context {
 
     pub fn set_token_count(&mut self, count: Option<usize>) {
         self.token_count = count;
+    }
+
+    /// Session-wide provider-reported token totals; zero until the first
+    /// request settles with usage.
+    pub fn session_totals(&self) -> SessionTotals {
+        self.session_totals
+    }
+
+    /// Folds one reported request into the session totals.
+    pub fn add_session_usage(&mut self, usage: Usage) {
+        self.session_totals.add(usage);
     }
 
     /// Provider-facing projection. Frozen tool results retain their call
@@ -922,6 +969,7 @@ impl Context {
             histories: self.histories.clone(),
             token_count: self.token_count,
             tool_compaction: self.tool_compaction.clone(),
+            session_totals: self.session_totals,
             identity: self.identity.clone(),
         }
     }
@@ -992,6 +1040,7 @@ impl Context {
             histories: deserialized.histories,
             token_count: deserialized.token_count,
             tool_compaction: deserialized.tool_compaction,
+            session_totals: deserialized.session_totals,
             identity: deserialized.identity,
         })
     }
@@ -1200,6 +1249,7 @@ mod tests {
             histories: vec![Message::User(prompt.into())],
             token_count: None,
             tool_compaction: ToolCompaction::default(),
+            session_totals: SessionTotals::default(),
             identity: None,
         }
     }
@@ -1267,6 +1317,40 @@ mod tests {
         .unwrap();
 
         assert_eq!(persisted.token_count, None);
+        assert_eq!(persisted.session_totals, SessionTotals::default());
+    }
+
+    #[tokio::test]
+    async fn session_totals_survive_archive_and_resume() {
+        let archive = TempArchive::new();
+        let mut context = context_with_prompt("session-1", "teach me borrow checking");
+        context.add_session_usage(Usage {
+            input_tokens: 50,
+            output_tokens: 4,
+            cached_tokens: Some(40),
+            cache_write_tokens: Some(30),
+        });
+        context.add_session_usage(Usage {
+            input_tokens: 60,
+            output_tokens: 5,
+            cached_tokens: Some(50),
+            cache_write_tokens: Some(10),
+        });
+
+        context.archive_in(&archive.path).await.unwrap();
+        let resumed = Context::resume_in(&archive.path, "session-1")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resumed.session_totals(),
+            SessionTotals {
+                input_tokens: 110,
+                output_tokens: 9,
+                cached_tokens: 90,
+                cache_write_tokens: 40,
+            }
+        );
     }
 
     #[test]
@@ -1706,6 +1790,7 @@ mod tests {
             ],
             token_count: None,
             tool_compaction: ToolCompaction::default(),
+            session_totals: SessionTotals::default(),
             identity: None,
         };
 
@@ -1723,6 +1808,7 @@ mod tests {
             ],
             token_count: None,
             tool_compaction: ToolCompaction::default(),
+            session_totals: SessionTotals::default(),
             identity: None,
         };
 
@@ -1854,6 +1940,10 @@ mod tests {
                 completed_turns: 3,
                 ..ToolCompaction::default()
             },
+            session_totals: SessionTotals {
+                input_tokens: 50,
+                ..SessionTotals::default()
+            },
             identity: None,
         };
 
@@ -1863,6 +1953,7 @@ mod tests {
         assert!(context.buf.is_empty());
         assert_eq!(context.token_count, None);
         assert_eq!(context.tool_compaction.completed_turns, 0);
+        assert_eq!(context.session_totals, SessionTotals::default());
         assert!(matches!(
             context.histories.as_slice(),
             [Message::System(global), Message::System(workspace)]

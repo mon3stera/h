@@ -33,6 +33,9 @@ pub struct OpenAIConfig {
     base_url: String,
     bearer_token: String,
     model: String,
+    /// Model context compaction runs on; `model` is the fallback when unset.
+    #[serde(default)]
+    compact_model: Option<String>,
     reasoning_effort: ReasoningEffort,
     context_window: Option<NonZeroUsize>,
     auto_compact_token_limit: Option<NonZeroUsize>,
@@ -46,6 +49,9 @@ pub struct AnthropicConfig {
     api_key: Option<String>,
     auth_token: Option<String>,
     model: String,
+    /// Model context compaction runs on; `model` is the fallback when unset.
+    #[serde(default)]
+    compact_model: Option<String>,
     reasoning_effort: ReasoningEffort,
     context_window: Option<NonZeroUsize>,
     auto_compact_token_limit: Option<NonZeroUsize>,
@@ -144,6 +150,12 @@ impl Config {
         self.profile().model()
     }
 
+    /// The model context compaction runs on: the profile's `compact_model`,
+    /// falling back to its `model` when unset.
+    pub fn compact_model(&self) -> Option<&str> {
+        self.profile().compact_model()
+    }
+
     /// The upstream the selected profile addresses: its request format and
     /// provider. Archived sessions can only be resumed under a matching one.
     pub fn identity(&self) -> Identity {
@@ -201,6 +213,13 @@ impl ProfileConfig {
         }
     }
 
+    pub fn compact_model(&self) -> Option<&str> {
+        match self {
+            Self::OpenAI(config) => config.compact_model(),
+            Self::Anthropic(config) => config.compact_model(),
+        }
+    }
+
     pub fn reasoning_effort(&self) -> ReasoningEffort {
         match self {
             Self::OpenAI(config) => config.reasoning_effort(),
@@ -229,6 +248,10 @@ impl OpenAIConfig {
         require_text(&format!("profiles.{id}.base_url"), &self.base_url)?;
         require_text(&format!("profiles.{id}.bearer_token"), &self.bearer_token)?;
         require_text(&format!("profiles.{id}.model"), &self.model)?;
+        validate_optional_text(
+            &format!("profiles.{id}.compact_model"),
+            self.compact_model.as_deref(),
+        )?;
 
         Ok(())
     }
@@ -247,6 +270,10 @@ impl OpenAIConfig {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub fn compact_model(&self) -> Option<&str> {
+        self.compact_model.as_deref()
     }
 
     pub fn reasoning_effort(&self) -> ReasoningEffort {
@@ -272,6 +299,10 @@ impl AnthropicConfig {
             self.auth_token.as_deref(),
         )?;
         require_text(&format!("profiles.{id}.model"), &self.model)?;
+        validate_optional_text(
+            &format!("profiles.{id}.compact_model"),
+            self.compact_model.as_deref(),
+        )?;
 
         if self.api_key.is_none() && self.auth_token.is_none() {
             anyhow::bail!("profiles.{id} must define at least one of api_key or auth_token");
@@ -298,6 +329,10 @@ impl AnthropicConfig {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub fn compact_model(&self) -> Option<&str> {
+        self.compact_model.as_deref()
     }
 
     pub fn reasoning_effort(&self) -> ReasoningEffort {
@@ -446,6 +481,34 @@ reasoning_effort = "max"
 
         assert_eq!(profile.api_key(), Some("secret"));
         assert_eq!(profile.auth_token(), None);
+    }
+
+    #[test]
+    fn compact_model_defaults_to_the_conversation_model() {
+        let config = Config::parse(VALID).unwrap();
+
+        assert_eq!(config.compact_model(), None);
+        assert_eq!(config.model(), "gpt-5.6-sol");
+    }
+
+    #[test]
+    fn compact_model_is_optional_and_must_not_be_blank() {
+        let source = VALID.replace(
+            "reasoning_effort = \"max\"",
+            "reasoning_effort = \"max\"\ncompact_model = \"gpt-4.1-mini\"",
+        );
+        let config = Config::parse(&source).unwrap();
+
+        assert_eq!(config.compact_model(), Some("gpt-4.1-mini"));
+        assert_eq!(config.model(), "gpt-5.6-sol");
+
+        let source = VALID.replace(
+            "reasoning_effort = \"max\"",
+            "reasoning_effort = \"max\"\ncompact_model = \"  \"",
+        );
+        let error = parse_error(&source);
+
+        assert!(error.contains("compact_model must not be empty"));
     }
 
     #[test]

@@ -26,6 +26,7 @@ impl TryFrom<AgentViewEvent> for RenderUnit {
             AgentViewEvent::TextDelta(_) => anyhow::bail!("must merge text delta"),
             AgentViewEvent::TurnStart
             | AgentViewEvent::TokenUsage { .. }
+            | AgentViewEvent::SessionUsage { .. }
             | AgentViewEvent::SessionStarted
             | AgentViewEvent::CommandFinished(_)
             | AgentViewEvent::TurnFinished { .. } => {
@@ -165,6 +166,12 @@ pub struct ViewState {
     pub turn_in_progress: bool,
     pub context_tokens: Option<usize>,
     pub turn_tokens: Option<usize>,
+    /// Provider-reported totals for the whole session, driving the cache
+    /// statistic on the status line. Zero until the first request settles.
+    pub session_input_tokens: usize,
+    pub session_output_tokens: usize,
+    pub session_cached_tokens: usize,
+    pub session_cache_write_tokens: usize,
     /// Bumped when drawable transcript content changes.
     pub revision: u64,
     /// Bumped alongside `revision` when only the streaming response tail changed.
@@ -211,11 +218,28 @@ pub fn reduce_view_event(state: &mut ViewState, event: AgentViewEvent) -> anyhow
             state.turn_tokens = turn;
             Ok(())
         }
+        AgentViewEvent::SessionUsage {
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            cache_write_tokens,
+        } => {
+            state.session_input_tokens = input_tokens;
+            state.session_output_tokens = output_tokens;
+            state.session_cached_tokens = cached_tokens;
+            state.session_cache_write_tokens = cache_write_tokens;
+            state.changed();
+            Ok(())
+        }
         AgentViewEvent::SessionStarted => {
             state.units.clear();
             state.turn_in_progress = false;
             state.context_tokens = None;
             state.turn_tokens = None;
+            state.session_input_tokens = 0;
+            state.session_output_tokens = 0;
+            state.session_cached_tokens = 0;
+            state.session_cache_write_tokens = 0;
             state.changed();
             Ok(())
         }
@@ -681,6 +705,32 @@ mod view_event_tests {
         reduce_view_event(&mut state, AgentViewEvent::TurnStart).unwrap();
         assert_eq!(state.turn_tokens, None, "a new turn starts a fresh total");
         assert_eq!(state.context_tokens, Some(2_400));
+    }
+
+    #[test]
+    fn session_usage_drives_the_cache_statistic_and_resets_with_the_session() {
+        let mut state = ViewState::default();
+
+        reduce_view_event(
+            &mut state,
+            AgentViewEvent::SessionUsage {
+                input_tokens: 100_000,
+                output_tokens: 2_000,
+                cached_tokens: 87_000,
+                cache_write_tokens: 1_200,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(state.session_input_tokens, 100_000);
+        assert_eq!(state.session_output_tokens, 2_000);
+        assert_eq!(state.session_cached_tokens, 87_000);
+        assert_eq!(state.session_cache_write_tokens, 1_200);
+
+        reduce_view_event(&mut state, AgentViewEvent::SessionStarted).unwrap();
+
+        assert_eq!(state.session_input_tokens, 0);
+        assert_eq!(state.session_cached_tokens, 0);
     }
 
     #[test]

@@ -64,6 +64,8 @@ pub struct AnthropicProviderConfig {
     api_key: Option<String>,
     auth_token: Option<String>,
     model: String,
+    /// Model context compaction runs on. `None` falls back to `model`.
+    compact_model: Option<String>,
     reasoning_effort: ReasoningEffort,
 }
 
@@ -80,8 +82,23 @@ impl AnthropicProviderConfig {
             api_key,
             auth_token,
             model: model.into(),
+            compact_model: None,
             reasoning_effort,
         }
+    }
+
+    /// Uses a dedicated model for context compaction, instead of the
+    /// conversation model. The compacted continuation state is model-agnostic
+    /// text, so a cheaper or faster model is safe here.
+    pub fn with_compact_model(mut self, model: impl Into<String>) -> Self {
+        self.compact_model = Some(model.into());
+        self
+    }
+
+    /// The model compaction requests run on: the configured compact model,
+    /// falling back to the conversation model.
+    pub fn compact_model(&self) -> &str {
+        self.compact_model.as_deref().unwrap_or(&self.model)
     }
 }
 
@@ -140,15 +157,20 @@ impl AnthropicProvider {
             object.remove("tool_choice");
         }
 
-        self.estimate_value(request, input)
+        self.estimate_value_with(&self.config.model, request, input)
     }
 
-    fn estimate_value(&self, mut value: Value, input: &[Message]) -> anyhow::Result<usize> {
+    /// Estimates a request as the named model would tokenize it.
+    fn estimate_value_with(
+        &self,
+        model: &str,
+        mut value: Value,
+        input: &[Message],
+    ) -> anyhow::Result<usize> {
         let image_count = redact_images(&mut value);
 
         let serialized = serde_json::to_string(&value)?;
-        let tokenizer =
-            bpe_for_model(&self.config.model).unwrap_or_else(|_| o200k_base_singleton());
+        let tokenizer = bpe_for_model(model).unwrap_or_else(|_| o200k_base_singleton());
         let text_tokens = tokenizer.count_ordinary(&serialized);
         let image_tokens = input
             .iter()
@@ -168,7 +190,7 @@ impl AnthropicProvider {
     fn compact_request(&self, input: &[Message]) -> anyhow::Result<MessageCreateParams> {
         let (_, messages) = conversation(input)?;
         let mut request = MessageCreateParams::new(
-            self.config.model.clone(),
+            self.config.compact_model(),
             MAX_COMPACT_OUTPUT_TOKENS,
             messages,
         );
@@ -261,7 +283,11 @@ impl Provider for AnthropicProvider {
         }
 
         let request = self.compact_request(input)?;
-        let input_tokens = self.estimate_value(serde_json::to_value(&request)?, input)?;
+        let input_tokens = self.estimate_value_with(
+            self.config.compact_model(),
+            serde_json::to_value(&request)?,
+            input,
+        )?;
         let response = match self.client.messages().create(request).await? {
             MessageCreateResult::Message(message) => message,
             MessageCreateResult::Stream(_) => {
@@ -275,7 +301,7 @@ impl Provider for AnthropicProvider {
             .collect::<Vec<_>>()
             .join("\n");
         let tokenizer =
-            bpe_for_model(&self.config.model).unwrap_or_else(|_| o200k_base_singleton());
+            bpe_for_model(self.config.compact_model()).unwrap_or_else(|_| o200k_base_singleton());
         let output_tokens = tokenizer.count_ordinary(&text);
         let state = Self::compaction(&text)?;
         let total_tokens = input_tokens.saturating_add(output_tokens);
@@ -284,6 +310,7 @@ impl Provider for AnthropicProvider {
             event = "provider.context.compacted",
             provider = "anthropic",
             method = "model",
+            model = self.config.compact_model(),
             state_bytes = state.len(),
             estimated_input_tokens = input_tokens,
             estimated_output_tokens = output_tokens,
@@ -525,6 +552,10 @@ struct EventParser {
     /// The cumulative output tokens of the finished response, reported at
     /// `message_delta`.
     output_tokens: Option<u64>,
+    /// Input tokens served from the cache, when the request hit one.
+    cache_read_tokens: Option<u64>,
+    /// Input tokens written into the cache, when the request created an entry.
+    cache_write_tokens: Option<u64>,
 }
 
 struct BlockState {
@@ -546,7 +577,9 @@ fn usage_input_tokens(usage: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    input.saturating_add(cache_creation).saturating_add(cache_read)
+    input
+        .saturating_add(cache_creation)
+        .saturating_add(cache_read)
 }
 
 impl EventParser {
@@ -561,6 +594,12 @@ impl EventParser {
                     .get("message")
                     .and_then(|message| message.get("usage"));
                 self.input_tokens = usage.map(usage_input_tokens);
+                self.cache_read_tokens = usage
+                    .and_then(|usage| usage.get("cache_read_input_tokens"))
+                    .and_then(Value::as_u64);
+                self.cache_write_tokens = usage
+                    .and_then(|usage| usage.get("cache_creation_input_tokens"))
+                    .and_then(Value::as_u64);
 
                 Ok(Vec::new())
             }
@@ -586,6 +625,8 @@ impl EventParser {
                     (Some(input), Some(output)) => Some(Usage {
                         input_tokens: input as usize,
                         output_tokens: output as usize,
+                        cached_tokens: self.cache_read_tokens.map(|tokens| tokens as usize),
+                        cache_write_tokens: self.cache_write_tokens.map(|tokens| tokens as usize),
                     }),
                     _ => None,
                 };
@@ -1143,7 +1184,8 @@ mod tests {
         let signals = parser.push(event("message_stop", json!({}))).unwrap();
 
         // The uncached input, cache writes, and cache reads are all input the
-        // provider processed; output arrives separately at message_delta.
+        // provider processed; output arrives separately at message_delta, and
+        // the cache split is carried alongside.
         assert!(matches!(
             signals.as_slice(),
             [ProviderSignal::Completed {
@@ -1151,6 +1193,8 @@ mod tests {
                 usage: Some(Usage {
                     input_tokens: 620,
                     output_tokens: 42,
+                    cached_tokens: Some(500),
+                    cache_write_tokens: Some(20),
                 }),
             }]
         ));
@@ -1217,6 +1261,47 @@ mod tests {
         .unwrap();
 
         assert_eq!(tool["input_schema"]["properties"]["item"]["type"], "object");
+    }
+
+    #[test]
+    fn compact_runs_on_the_configured_compact_model_when_set() {
+        let provider = AnthropicProvider::from_config(
+            AnthropicProviderConfig::new(
+                "https://example.com",
+                Some("key".to_owned()),
+                None,
+                "main-model",
+                ReasoningEffort::Medium,
+            )
+            .with_compact_model("compact-model"),
+        )
+        .unwrap();
+
+        let request = provider
+            .compact_request(&[Message::User("inspect the project".into())])
+            .unwrap();
+
+        assert_eq!(request.model, "compact-model");
+        assert_eq!(provider.config.compact_model(), "compact-model");
+    }
+
+    #[test]
+    fn compact_falls_back_to_the_conversation_model_when_unset() {
+        let provider = AnthropicProvider::from_config(AnthropicProviderConfig::new(
+            "https://example.com",
+            Some("key".to_owned()),
+            None,
+            "main-model",
+            ReasoningEffort::Medium,
+        ))
+        .unwrap();
+
+        let request = provider
+            .compact_request(&[Message::User("inspect the project".into())])
+            .unwrap();
+
+        assert_eq!(request.model, "main-model");
+        assert_eq!(provider.config.compact_model(), "main-model");
     }
 
     #[test]

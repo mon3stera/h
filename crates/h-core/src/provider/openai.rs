@@ -117,6 +117,8 @@ pub struct OpenAIProviderConfig {
     base_url: String,
     bearer_token: String,
     model: String,
+    /// Model context compaction runs on. `None` falls back to `model`.
+    compact_model: Option<String>,
     reasoning_effort: OpenAIReasoningEffort,
     /// Stable routing key for prompt caching, when the model supports it.
     /// Requests sharing a key are routed consistently and, on GPT-5.6 and
@@ -135,9 +137,24 @@ impl OpenAIProviderConfig {
             base_url: base_url.into(),
             bearer_token: bearer_token.into(),
             model: model.into(),
+            compact_model: None,
             reasoning_effort: reasoning_effort.into(),
             prompt_cache_key: None,
         }
+    }
+
+    /// Uses a dedicated model for context compaction, instead of the
+    /// conversation model. Both the server-side compact endpoint and the
+    /// model-based fallback run on it.
+    pub fn with_compact_model(mut self, model: impl Into<String>) -> Self {
+        self.compact_model = Some(model.into());
+        self
+    }
+
+    /// The model compaction requests run on: the configured compact model,
+    /// falling back to the conversation model.
+    pub fn compact_model(&self) -> &str {
+        self.compact_model.as_deref().unwrap_or(&self.model)
     }
 
     /// Sets the `prompt_cache_key` sent on every request. Callers must gate
@@ -267,6 +284,10 @@ impl OpenAIProvider {
                 let usage = completed.response.usage.as_ref().map(|usage| Usage {
                     input_tokens: usage.input_tokens as usize,
                     output_tokens: usage.output_tokens as usize,
+                    cached_tokens: Some(usage.input_tokens_details.cached_tokens as usize),
+                    // `cache_write_tokens` is not modelled by the SDK type and
+                    // is recovered from the raw event in `stream` instead.
+                    cache_write_tokens: None,
                 });
                 tracing::info!(
                     event = "provider.response.completed",
@@ -423,6 +444,11 @@ impl OpenAIProvider {
     }
 
     fn estimate_values(&self, values: &[Value]) -> anyhow::Result<usize> {
+        self.estimate_values_with(&self.config.model, values)
+    }
+
+    /// Estimates values as the named model would tokenize them.
+    fn estimate_values_with(&self, model: &str, values: &[Value]) -> anyhow::Result<usize> {
         if values.is_empty() {
             return Ok(0);
         }
@@ -430,8 +456,7 @@ impl OpenAIProvider {
         let mut values = values.to_vec();
         let image_count = values.iter_mut().map(redact_images).sum::<usize>();
         let input = serde_json::to_string(&values)?;
-        let tokenizer =
-            bpe_for_model(&self.config.model).unwrap_or_else(|_| o200k_base_singleton());
+        let tokenizer = bpe_for_model(model).unwrap_or_else(|_| o200k_base_singleton());
 
         Ok(tokenizer
             .count_ordinary(&input)
@@ -483,7 +508,7 @@ impl OpenAIProvider {
         messages.extend(input);
 
         Ok(SummaryRequest {
-            model: self.config.model.clone(),
+            model: self.config.compact_model().to_owned(),
             input: messages,
             stream: false,
         })
@@ -514,9 +539,11 @@ impl OpenAIProvider {
 
     async fn compact_with_model(&self, input: Vec<Value>) -> anyhow::Result<Compaction> {
         let request = self.build_summary_request(input)?;
-        let input_tokens = self.estimate_values(&request.input)?;
+        let input_tokens =
+            self.estimate_values_with(self.config.compact_model(), &request.input)?;
         let response: CompactResponse = self.client.responses().create_byot(request).await?;
-        let output_tokens = self.estimate_values(&response.output)?;
+        let output_tokens =
+            self.estimate_values_with(self.config.compact_model(), &response.output)?;
         let state = Self::summary_state(response.output)?;
         let total_tokens = input_tokens.saturating_add(output_tokens);
 
@@ -524,6 +551,7 @@ impl OpenAIProvider {
             event = "provider.context.compacted",
             provider = "openai",
             method = "model",
+            model = self.config.compact_model(),
             state_bytes = state.len(),
             estimated_input_tokens = input_tokens,
             estimated_output_tokens = output_tokens,
@@ -1259,6 +1287,19 @@ fn search(call: WebSearchToolCall) -> anyhow::Result<Search> {
     Ok(Search::new(id, status, action, state))
 }
 
+/// `cache_write_tokens` (GPT-5.6 and later) is absent from the SDK's
+/// `ResponseUsage`, so it must be read from the raw event JSON before
+/// deserialization drops the unknown field.
+fn cache_write_tokens(event: &Value) -> Option<usize> {
+    event
+        .get("response")
+        .and_then(|response| response.get("usage"))
+        .and_then(|usage| usage.get("input_tokens_details"))
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .map(|tokens| tokens as usize)
+}
+
 fn patch(v: &mut Value) {
     match v {
         Value::Object(obj) => {
@@ -1340,10 +1381,10 @@ impl Provider for OpenAIProvider {
         }
 
         let request = CompactRequest {
-            model: self.config.model.clone(),
+            model: self.config.compact_model().to_owned(),
             input: input.clone(),
         };
-        let input_tokens = self.estimate_values(&input)?;
+        let input_tokens = self.estimate_values_with(self.config.compact_model(), &input)?;
         let response: CompactResponse = match self.client.responses().compact_byot(request).await {
             Ok(response) => response,
             Err(error) if is_unsupported_compact_error(&error) => {
@@ -1361,7 +1402,8 @@ impl Provider for OpenAIProvider {
             Err(error) => return Err(error.into()),
         };
         let item_count = response.output.len();
-        let output_tokens = self.estimate_values(&response.output)?;
+        let output_tokens =
+            self.estimate_values_with(self.config.compact_model(), &response.output)?;
         let state = serde_json::to_vec(&response.output)?;
         let total_tokens = input_tokens.saturating_add(output_tokens);
 
@@ -1369,6 +1411,7 @@ impl Provider for OpenAIProvider {
             event = "provider.context.compacted",
             provider = "openai",
             method = "native",
+            model = self.config.compact_model(),
             item_count,
             state_bytes = state.len(),
             estimated_input_tokens = input_tokens,
@@ -1397,15 +1440,29 @@ impl Provider for OpenAIProvider {
             .map(|event| match event {
                 Ok(mut value) => {
                     patch(&mut value);
+                    let cache_write_tokens = cache_write_tokens(&value);
                     let raw = serde_json::to_string(&value).unwrap();
                     serde_json::from_value::<ResponseStreamEvent>(value)
+                        .map(|event| (event, cache_write_tokens))
                         .map_err(|error| OpenAIError::JSONDeserialize(error, raw))
                 }
                 Err(error) => Err(error),
             })
             .filter_map(|result| async move {
                 match result {
-                    Ok(event) => Some(Self::signal(event)),
+                    Ok((event, cache_write_tokens)) => {
+                        let mut signal = match Self::signal(event) {
+                            Ok(signal) => signal,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        if let ProviderSignal::Completed {
+                            usage: Some(usage), ..
+                        } = &mut signal
+                        {
+                            usage.cache_write_tokens = cache_write_tokens;
+                        }
+                        Some(Ok(signal))
+                    }
                     Err(err) if is_ignorable_stream_event(&err) => None,
                     Err(error) => Some(Err(anyhow::Error::from(error))),
                 }
@@ -1882,9 +1939,33 @@ mod tests {
                 usage: Some(Usage {
                     input_tokens: 1234,
                     output_tokens: 56,
+                    cached_tokens: Some(0),
+                    cache_write_tokens: None,
                 }),
             }
         ));
+    }
+
+    #[test]
+    fn cache_write_tokens_is_read_from_the_raw_event() {
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens_details": { "cache_write_tokens": 42 },
+                },
+            },
+        });
+        assert_eq!(cache_write_tokens(&completed), Some(42));
+
+        assert_eq!(
+            cache_write_tokens(&json!({"type": "response.output_item.done"})),
+            None
+        );
+        assert_eq!(
+            cache_write_tokens(&json!({"type": "response.completed", "response": {"usage": {}}})),
+            None
+        );
     }
 
     #[test]
@@ -1955,6 +2036,24 @@ mod tests {
         assert_eq!(value["input"][1]["role"], "user");
         assert!(value.get("tools").is_none());
         assert!(value.get("instructions").is_none());
+    }
+
+    #[test]
+    fn summary_requests_run_on_the_configured_compact_model() {
+        let provider = OpenAIProvider::from_config(
+            OpenAIProviderConfig::new(
+                "https://example.com",
+                "secret",
+                "gpt-5.6-sol",
+                ReasoningEffort::High,
+            )
+            .with_compact_model("gpt-4.1-mini"),
+        );
+        let input = OpenAIProvider::input(&[Message::User("old prompt".into())]).unwrap();
+        let request = provider.build_summary_request(input).unwrap();
+        let value = serde_json::to_value(request).unwrap();
+
+        assert_eq!(value["model"], "gpt-4.1-mini");
     }
 
     #[tokio::test]
@@ -2084,6 +2183,53 @@ mod tests {
 
         assert_eq!(request.0, "/responses/compact");
         assert!(compaction.total_tokens().is_some_and(|tokens| tokens > 0));
+    }
+
+    #[tokio::test]
+    async fn native_compaction_runs_on_the_configured_compact_model() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+
+            respond(
+                &mut stream,
+                "200 OK",
+                json!({
+                    "output": [{
+                        "type": "compaction",
+                        "id": "cmp-1",
+                        "encrypted_content": "opaque"
+                    }]
+                }),
+            )
+            .await;
+
+            request
+        });
+
+        let provider = OpenAIProvider::from_config(
+            OpenAIProviderConfig::new(
+                format!("http://{address}"),
+                "secret",
+                "gpt-5.6-sol",
+                ReasoningEffort::High,
+            )
+            .with_compact_model("gpt-4.1-mini"),
+        );
+
+        provider
+            .compact(&[Message::User("inspect the project".into())])
+            .await
+            .unwrap()
+            .unwrap();
+
+        let request = server.await.unwrap();
+
+        assert_eq!(request.0, "/responses/compact");
+        assert_eq!(request.1["model"], "gpt-4.1-mini");
     }
 
     #[test]
