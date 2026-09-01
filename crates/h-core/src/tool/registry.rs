@@ -18,12 +18,18 @@ pub struct ToolRegistry {
     tools: HashMap<String, RegisteredTool>,
 }
 
+/// One tool contributed to a [`ToolSink`]: the tool plus how its calls render.
+pub struct ToolContribution {
+    pub tool: Box<dyn DynTool>,
+    pub presenter: Box<dyn Presenter>,
+}
+
 /// A contribution-style tool collection: plugins push tools in, the host
 /// drains them into the agent's registry. Cloneable, so every plugin holds a
 /// handle to the same sink while it runs.
 #[derive(Clone, Default)]
 pub struct ToolSink {
-    tools: Arc<Mutex<Vec<Box<dyn DynTool>>>>,
+    tools: Arc<Mutex<Vec<ToolContribution>>>,
 }
 
 impl ToolSink {
@@ -32,18 +38,30 @@ impl ToolSink {
     }
 
     pub fn push_boxed(&self, tool: Box<dyn DynTool>) {
-        self.tools
-            .lock()
-            .expect("tool sink lock poisoned")
-            .push(tool);
+        self.push_boxed_with_presenter(tool, Box::new(DefaultPresenter));
     }
 
     pub fn push(&self, tool: impl DynTool + 'static) {
         self.push_boxed(Box::new(tool));
     }
 
+    pub fn push_boxed_with_presenter(&self, tool: Box<dyn DynTool>, presenter: Box<dyn Presenter>) {
+        self.tools
+            .lock()
+            .expect("tool sink lock poisoned")
+            .push(ToolContribution { tool, presenter });
+    }
+
+    pub fn push_with_presenter(
+        &self,
+        tool: impl DynTool + 'static,
+        presenter: impl Presenter + 'static,
+    ) {
+        self.push_boxed_with_presenter(Box::new(tool), Box::new(presenter));
+    }
+
     /// Drains every collected tool. Later pushes start a fresh batch.
-    pub fn take(&self) -> Vec<Box<dyn DynTool>> {
+    pub fn take(&self) -> Vec<ToolContribution> {
         std::mem::take(&mut *self.tools.lock().expect("tool sink lock poisoned"))
     }
 
@@ -72,6 +90,14 @@ impl ToolRegistry {
 
     pub fn register_boxed(&mut self, tool: Box<dyn DynTool>) -> &mut Self {
         self.insert_boxed(tool, Box::new(DefaultPresenter))
+    }
+
+    pub fn register_boxed_with_presenter(
+        &mut self,
+        tool: Box<dyn DynTool>,
+        presenter: Box<dyn Presenter>,
+    ) -> &mut Self {
+        self.insert_boxed(tool, presenter)
     }
 
     pub fn register_with_presenter<T, P>(&mut self, tool: T, presenter: P) -> &mut Self

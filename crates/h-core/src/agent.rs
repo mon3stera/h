@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,14 +16,13 @@ use crate::{
     event::{AgentCommand, AgentEvent, AgentViewEvent, CompletedReason, ProviderSignal, Usage},
     input::UserInput,
     interaction::Bridge,
+    pipeline::{AgentPostStep, AgentPreRequest, AgentToolGate, StepReport},
     provider::{Provider, ProviderEventStream},
     skill::Registry as SkillRegistry,
-    tool::{
-        AskTool, BashTool, DynTool, EditTool, FetchTool, FileBufferStore, GrepTool, Presenter,
-        ReadFileTool, ToolCall, ToolCallResult, ToolRegistry, WriteFileTool,
-    },
+    tool::{DynTool, Presenter, ToolCall, ToolCallResult, ToolRegistry},
 };
 use futures::StreamExt;
+use nodus::Ctx;
 use serde_json::Value;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
@@ -241,8 +241,11 @@ pub struct Agent<P> {
     event_bus: EventBus<AgentEvent>,
     view_bus: EventBus<AgentViewEvent>,
     context: Context,
-    tool: ToolRegistry,
-    provider: P,
+    tool: Arc<ToolRegistry>,
+    provider: Arc<P>,
+    /// The kernel context the extension-point waterfalls dispatch through.
+    /// `None` keeps the loop running its built-in behaviors directly.
+    ctx: Option<Ctx>,
     turn: NextTurn,
     auto_compact_token_limit: usize,
     compact_available: bool,
@@ -266,8 +269,9 @@ where
             event_bus: EventBus::new(),
             view_bus: EventBus::new(),
             context,
-            tool: ToolRegistry::new(),
-            provider,
+            tool: Arc::new(ToolRegistry::new()),
+            provider: Arc::new(provider),
+            ctx: None,
             turn: NextTurn::Continue,
             auto_compact_token_limit: usize::MAX,
             compact_available: true,
@@ -289,16 +293,29 @@ where
         self
     }
 
+    /// Attaches the kernel context the loop dispatches its extension-point
+    /// waterfalls ([`AgentPreRequest`], [`AgentToolGate`], [`AgentPostStep`])
+    /// through. Middlewares registered on the context — typically by plugins
+    /// in descendant realms — wrap the loop's built-in behaviors.
+    pub fn with_kernel_ctx(&mut self, ctx: Ctx) -> &mut Self {
+        self.ctx = Some(ctx);
+        self
+    }
+
+    fn tool_registry_mut(&mut self) -> &mut ToolRegistry {
+        Arc::get_mut(&mut self.tool).expect("tools must be registered before the agent runs")
+    }
+
     pub fn register_tool<T>(&mut self, tool: T) -> &mut Self
     where
         T: DynTool + 'static,
     {
-        self.tool.register(tool);
+        self.tool_registry_mut().register(tool);
         self
     }
 
     pub fn register_tool_boxed(&mut self, tool: Box<dyn DynTool>) -> &mut Self {
-        self.tool.register_boxed(tool);
+        self.tool_registry_mut().register_boxed(tool);
         self
     }
 
@@ -307,7 +324,8 @@ where
         T: DynTool + 'static,
         R: Presenter + 'static,
     {
-        self.tool.register_with_presenter(tool, presenter);
+        self.tool_registry_mut()
+            .register_with_presenter(tool, presenter);
         self
     }
 
@@ -329,28 +347,29 @@ where
         self.view_bus.subscribe()
     }
 
+    /// Adopts every tool contributed to `sink` into the registry. This is how
+    /// plugin-contributed tools enter the agent; call it once, after the
+    /// tool plugins are ready and before [`Agent::initialize`].
+    pub fn adopt_tools(&mut self, sink: &crate::tool::ToolSink) -> usize {
+        let contributions = sink.take();
+        let count = contributions.len();
+
+        for contribution in contributions {
+            self.tool_registry_mut()
+                .register_boxed_with_presenter(contribution.tool, contribution.presenter);
+        }
+
+        count
+    }
+
     /// Registers the built-in tools. `bridge` is handed to the tools that need
     /// an answer from the user; tool batches are executed sequentially, so at
     /// most one such request is outstanding at a time.
     pub fn with_internal_tools(&mut self, bridge: Bridge) -> anyhow::Result<&mut Self> {
-        let file_buffers = FileBufferStore::default();
+        let sink = crate::tool::ToolSink::new();
 
-        self.tool
-            .register_with_presenter(AskTool::new(bridge), crate::tool::AskPresenter);
-
-        self.tool
-            .register_with_presenter(
-                ReadFileTool::new(file_buffers.clone()),
-                crate::tool::ReadFilePresenter,
-            )
-            .register_with_presenter(
-                WriteFileTool::new(file_buffers),
-                crate::tool::WriteFilePresenter,
-            )
-            .register_with_presenter(FetchTool::new()?, crate::tool::FetchPresenter)
-            .register_with_presenter(GrepTool, crate::tool::GrepPresenter)
-            .register_with_presenter(EditTool, crate::tool::EditPresenter)
-            .register_with_presenter(BashTool::new(), crate::tool::BashPresenter);
+        crate::plugin::push_core_tools(&sink, bridge)?;
+        self.adopt_tools(&sink);
 
         Ok(self)
     }
@@ -384,7 +403,9 @@ where
     pub fn initialize(&mut self) -> anyhow::Result<()> {
         let definitions = self.tool.definitions()?;
 
-        self.provider.define_tools(definitions)?;
+        Arc::get_mut(&mut self.provider)
+            .expect("the provider must be configured before the agent runs")
+            .define_tools(definitions)?;
         self.view_bus.broadcast(AgentViewEvent::Startup {
             model: self.provider.model().to_owned(),
             thinking_effort: self.provider.thinking_effort().map(str::to_owned),
@@ -715,8 +736,25 @@ where
         true
     }
 
-    async fn handle_tool_call(&self, call: &crate::tool::ToolCall) -> crate::tool::ToolCallResult {
-        self.tool.call(call).await
+    /// Executes a tool call through the [`AgentToolGate`] waterfall: the
+    /// built-in behavior dispatches into the registry; middlewares may deny
+    /// the call or rewrite its arguments before that happens.
+    async fn handle_tool_call(&self, call: &ToolCall) -> ToolCallResult {
+        let tool = Arc::clone(&self.tool);
+
+        let execute = move |call: ToolCall| {
+            let tool = Arc::clone(&tool);
+
+            async move { tool.call(&call).await }
+        };
+
+        match &self.ctx {
+            Some(ctx) => {
+                ctx.waterfall::<AgentToolGate, _, _>(call.clone(), execute)
+                    .await
+            }
+            None => execute(call.clone()).await,
+        }
     }
 
     fn record_tool_result(&mut self, call: &ToolCall, result: ToolCallResult) {
@@ -1239,15 +1277,33 @@ where
         );
     }
 
+    /// Opens the provider stream through the [`AgentPreRequest`] waterfall:
+    /// registered middlewares may rewrite `messages` before the built-in
+    /// behavior opens the stream, observe it, or veto the request.
     async fn open_stream(
         &self,
-        messages: &[Message],
+        messages: Vec<Message>,
         cancellation: &CancellationToken,
     ) -> anyhow::Result<Option<ProviderEventStream>> {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Ok(None),
-            opened = self.provider.stream(messages) => opened.map(Some),
+        let provider = Arc::clone(&self.provider);
+        let cancellation = cancellation.clone();
+
+        let open = move |messages: Vec<Message>| {
+            let provider = Arc::clone(&provider);
+            let cancellation = cancellation.clone();
+
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Ok(None),
+                    opened = provider.stream(&messages) => opened.map(Some),
+                }
+            }
+        };
+
+        match &self.ctx {
+            Some(ctx) => ctx.waterfall::<AgentPreRequest, _, _>(messages, open).await,
+            None => open(messages).await,
         }
     }
 
@@ -1262,7 +1318,7 @@ where
 
         let messages = self.context.provider_messages();
         let input_tokens = self.estimate_request_tokens(&messages);
-        let mut stream = match self.open_stream(&messages, cancellation).await {
+        let mut stream = match self.open_stream(messages, cancellation).await {
             Ok(Some(stream)) => stream,
             Ok(None) => return Ok(RequestAttempt::Interrupted),
             Err(error) => {
@@ -1371,6 +1427,19 @@ where
         }
     }
 
+    /// Emits a settled request through the [`AgentPostStep`] waterfall. The
+    /// built-in behavior is a no-op; observers see the report on the way down.
+    async fn report_step(&self, report: StepReport) {
+        let settle = |report: StepReport| async move {
+            let _ = report;
+        };
+
+        match &self.ctx {
+            Some(ctx) => ctx.waterfall::<AgentPostStep, _, _>(report, settle).await,
+            None => settle(report).await,
+        }
+    }
+
     async fn next_turn(
         &mut self,
         metrics: &mut TurnMetrics,
@@ -1408,6 +1477,15 @@ where
                         attempt,
                         duration_ms = request_started.elapsed().as_millis() as u64
                     );
+
+                    let report = StepReport {
+                        request_index,
+                        total_tokens: metrics.total_tokens,
+                        usage: metrics.usage,
+                        duration_ms: request_started.elapsed().as_millis() as u64,
+                    };
+
+                    self.report_step(report).await;
 
                     return Ok(());
                 }
@@ -2472,7 +2550,7 @@ mod tests {
 
     fn seed_read_summary<P: Provider>(agent: &mut Agent<P>) {
         agent
-            .tool
+            .tool_registry_mut()
             .register(ReadFileTool::new(FileBufferStore::default()));
         *agent.context.histories_mut() = vec![
             Message::ToolCall {
@@ -2933,7 +3011,7 @@ mod tests {
             input: input.clone(),
         });
         agent
-            .tool
+            .tool_registry_mut()
             .register(ReadFileTool::new(FileBufferStore::default()));
         *agent.context.histories_mut() = vec![
             Message::ToolCall {
@@ -2958,7 +3036,7 @@ mod tests {
             .complete_turn(NonZeroUsize::new(1).unwrap(), &agent.tool);
 
         let messages = agent.context.provider_messages();
-        agent.open_stream(&messages, &cancellation()).await.unwrap();
+        agent.open_stream(messages, &cancellation()).await.unwrap();
 
         assert!(matches!(
             input.lock().unwrap().as_slice(),
@@ -3050,7 +3128,7 @@ mod tests {
         ];
         let mut agent = Agent::new(ToolProvider { calls });
 
-        agent.tool.register(BlockingTool {
+        agent.tool_registry_mut().register(BlockingTool {
             started: started.clone(),
             cancelled: cancelled.clone(),
         });
@@ -3825,7 +3903,7 @@ mod tests {
 
         cancellation.cancel();
         let messages = agent.context.provider_messages();
-        let stream = agent.open_stream(&messages, &cancellation).await.unwrap();
+        let stream = agent.open_stream(messages, &cancellation).await.unwrap();
 
         assert!(stream.is_none());
         assert_eq!(agent.provider.attempts(), 0);
@@ -4075,5 +4153,208 @@ mod tests {
         assert_eq!(presentation.label, "built-in");
         assert_eq!(presentation.target.as_deref(), Some("cargo test"));
         assert!(matches!(presentation.status, ToolCallStatus::Running));
+    }
+
+    struct RecordingTool {
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DynTool for RecordingTool {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+
+        fn description(&self) -> &str {
+            "records the arguments of every call"
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        fn definition(&self) -> anyhow::Result<ToolDefinition> {
+            Ok(ToolDefinition {
+                name: "recorder".to_owned(),
+                description: "records the arguments of every call".to_owned(),
+                arguments: json!({ "type": "object" }),
+            })
+        }
+
+        async fn call(&self, arguments: Value) -> anyhow::Result<ToolOutput<Value>> {
+            self.calls.lock().unwrap().push(arguments);
+
+            Ok(ToolOutput::new(json!({ "ok": true })))
+        }
+
+        fn compact(&self, _summary: &Summary) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn cancel(&self, _arguments: Value) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_gate_middleware_can_deny_a_call() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::new(ToolProvider { calls: Vec::new() });
+
+        agent.tool_registry_mut().register(RecordingTool {
+            calls: calls.clone(),
+        });
+
+        let kernel = nodus::Kernel::new();
+        let ctx = kernel.root_ctx();
+
+        ctx.middleware::<AgentToolGate, _, _>(|call, _next| async move {
+            ToolCallResult::failure(call.id().clone(), "denied by policy")
+        });
+
+        agent.with_kernel_ctx(ctx);
+
+        let result = agent
+            .handle_tool_call(&ToolCall::new("gate-1", "recorder", json!({})))
+            .await;
+
+        assert_eq!(
+            result.into_provider_output(),
+            json!({ "error": "denied by policy" }).to_string()
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a denied call must never reach the tool"
+        );
+
+        kernel.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn tool_gate_middleware_can_rewrite_arguments() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::new(ToolProvider { calls: Vec::new() });
+
+        agent.tool_registry_mut().register(RecordingTool {
+            calls: calls.clone(),
+        });
+
+        let kernel = nodus::Kernel::new();
+        let ctx = kernel.root_ctx();
+
+        ctx.middleware::<AgentToolGate, _, _>(|call, next| async move {
+            let mut arguments = call.arguments().clone();
+            arguments["injected"] = json!(true);
+
+            let rewritten = ToolCall::new(call.id().clone(), call.name(), arguments);
+
+            next.run(rewritten).await
+        });
+
+        agent.with_kernel_ctx(ctx);
+
+        agent
+            .handle_tool_call(&ToolCall::new(
+                "gate-2",
+                "recorder",
+                json!({ "original": true }),
+            ))
+            .await;
+
+        let calls = calls.lock().unwrap();
+
+        assert_eq!(
+            calls.as_slice(),
+            [json!({ "original": true, "injected": true })],
+            "the gate rewrote the arguments before execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_request_middleware_can_rewrite_messages() {
+        let input = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::new(CapturingProvider {
+            input: input.clone(),
+        });
+
+        let kernel = nodus::Kernel::new();
+        let ctx = kernel.root_ctx();
+
+        ctx.middleware::<AgentPreRequest, _, _>(|mut messages, next| async move {
+            messages.push(Message::ToolCall {
+                call_id: "injected".to_owned(),
+                name: "redacted".to_owned(),
+                arguments: "{}".to_owned(),
+            });
+
+            next.run(messages).await
+        });
+
+        agent.with_kernel_ctx(ctx);
+
+        let messages = vec![Message::ToolCall {
+            call_id: "original".to_owned(),
+            name: "search".to_owned(),
+            arguments: "{}".to_owned(),
+        }];
+
+        agent.open_stream(messages, &cancellation()).await.unwrap();
+
+        assert_eq!(
+            input.lock().unwrap().len(),
+            2,
+            "the provider saw the rewritten request"
+        );
+        assert!(matches!(
+            input.lock().unwrap().last(),
+            Some(Message::ToolCall { call_id, .. }) if call_id == "injected"
+        ));
+
+        kernel.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn post_step_reports_reach_observers() {
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::new(ToolProvider { calls: Vec::new() });
+
+        let kernel = nodus::Kernel::new();
+        let ctx = kernel.root_ctx();
+
+        let observed = reports.clone();
+
+        ctx.middleware::<AgentPostStep, _, _>(move |report, next| {
+            let reports = observed.clone();
+
+            async move {
+                reports.lock().unwrap().push(report.clone());
+
+                next.run(report).await
+            }
+        });
+
+        agent.with_kernel_ctx(ctx);
+
+        agent
+            .report_step(StepReport {
+                request_index: 1,
+                total_tokens: Some(120),
+                usage: Some(Usage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                }),
+                duration_ms: 42,
+            })
+            .await;
+
+        let observed = reports.lock().unwrap().clone();
+
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].request_index, 1);
+        assert_eq!(observed[0].total_tokens, Some(120));
+
+        kernel.dispose().await;
     }
 }

@@ -28,7 +28,7 @@ pub use presentation::{
     ToolCallStatus,
 };
 pub use read::{ReadFilePresenter, ReadFileTool};
-pub use registry::{ToolRegistry, ToolSink};
+pub use registry::{ToolContribution, ToolRegistry, ToolSink};
 pub use summary::Summary;
 pub use write::{WriteFilePresenter, WriteFileTool};
 

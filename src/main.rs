@@ -10,10 +10,7 @@ use h_core::{
         openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
     },
 };
-use h_memory::{
-    Store as MemoryStore,
-    tool::{ReadPresenter, ReadTool, SearchPresenter, SearchTool, WritePresenter, WriteTool},
-};
+use h_memory::Store as MemoryStore;
 use nodus::Kernel;
 use tokio::sync::mpsc;
 
@@ -221,13 +218,36 @@ pub(crate) async fn build_agent(
     agent
         .with_auto_compact_token_limit(auto_compact_token_limit)
         .with_tool_summary_turn_interval(tool_summary_turn_interval);
-    agent.with_internal_tools(bridge)?;
 
-    let memory = MemoryStore::discover().await?;
-    agent
-        .register_tool_with_presenter(ReadTool::new(memory.clone()), ReadPresenter)
-        .register_tool_with_presenter(SearchTool::new(memory.clone()), SearchPresenter)
-        .register_tool_with_presenter(WriteTool::new(memory.clone()), WritePresenter);
+    let kernel = Kernel::new();
+    let root = kernel.root_ctx();
+    let sink = h_core::tool::ToolSink::new();
+
+    // Host-provided services: the tool sink plugins contribute into, the
+    // interaction bridge for the ask tool, and the MCP server configuration.
+    root.provide(Arc::new(sink.clone())).await;
+    root.provide(Arc::new(bridge)).await;
+    root.provide(Arc::new(mcp_config)).await;
+
+    // Tool plugins contribute into the sink; the MCP plugin also starts its
+    // servers. A failing plugin fails its fiber; disposal closes whatever
+    // the earlier plugins already started.
+    let (core, memory_plugin, mcp) = (
+        root.register(h_core::plugin::CoreToolsPlugin),
+        root.register(h_memory::MemoryPlugin),
+        root.register(h_mcp::McpPlugin),
+    );
+    for fiber in [core, memory_plugin, mcp] {
+        if let Err(error) = fiber.wait_ready().await {
+            kernel.dispose().await;
+            return Err(error);
+        }
+    }
+
+    // The memory plugin provides the store; the bootstrap reads its snapshot.
+    let memory = root
+        .get::<MemoryStore>()
+        .ok_or_else(|| anyhow::anyhow!("the memory plugin did not provide the store"))?;
 
     match (id, bootstrap) {
         // A resumed context already carries the system messages the original
@@ -239,7 +259,7 @@ pub(crate) async fn build_agent(
             anyhow::bail!("an instruction bootstrap cannot resume an archived session")
         }
         (None, Bootstrap::Default) => {
-            let memory = memory.snapshot().await?;
+            let snapshot = memory.snapshot().await?;
             let executable = std::env::current_exe()?;
 
             agent
@@ -249,7 +269,7 @@ pub(crate) async fn build_agent(
                 .with_skills()
                 .await?;
             agent
-                .with_system_prompt(memory.content)
+                .with_system_prompt(snapshot.content)
                 .with_workspace_info()
                 .await?;
         }
@@ -258,31 +278,10 @@ pub(crate) async fn build_agent(
         }
     }
 
-    let kernel = Kernel::new();
-    let root = kernel.root_ctx();
-    let sink = h_core::tool::ToolSink::new();
+    let plugin_tools = agent.adopt_tools(&sink);
+    agent.with_kernel_ctx(root.fork("agent").ctx());
 
-    // The MCP plugin starts reactively once both injected services exist;
-    // a failing server fails the plugin's fiber, and disposal closes
-    // whatever was already started.
-    root.provide(Arc::new(mcp_config)).await;
-    root.provide(Arc::new(sink.clone())).await;
-
-    let mcp_fiber = root.register(h_mcp::McpPlugin);
-
-    if let Err(error) = mcp_fiber.wait_ready().await {
-        kernel.dispose().await;
-        return Err(error);
-    }
-
-    let tools = sink.take();
-    let mcp_tool_count = tools.len();
-
-    for tool in tools {
-        agent.register_tool_boxed(tool);
-    }
-
-    tracing::info!(event = "mcp.plugin.started", tool_count = mcp_tool_count);
+    tracing::info!(event = "agent.plugins.ready", tool_count = plugin_tools);
 
     Ok((agent, context_window, kernel))
 }

@@ -1,0 +1,54 @@
+//! Built-in h tools as a nodus plugin.
+//!
+//! [`CoreToolsPlugin`] registers the workspace tools the agent ships with —
+//! ask, read, write, edit, fetch, grep, bash — into the [`ToolSink`] service.
+//! It is the pluginized form of `Agent::with_internal_tools`; both share
+//! [`push_core_tools`], so the tool set is named in exactly one place.
+
+use crate::interaction::Bridge;
+use crate::tool::{
+    AskPresenter, AskTool, BashPresenter, BashTool, EditPresenter, EditTool, FetchPresenter,
+    FetchTool, FileBufferStore, GrepPresenter, GrepTool, ReadFilePresenter, ReadFileTool, ToolSink,
+    WriteFilePresenter, WriteFileTool,
+};
+use nodus::{Ctx, Plugin, ServiceKey};
+
+/// The built-in workspace tools, contributed through the tool sink.
+pub struct CoreToolsPlugin;
+
+#[nodus::async_trait]
+impl Plugin for CoreToolsPlugin {
+    fn name(&self) -> &str {
+        "h-tools"
+    }
+
+    fn inject(&self) -> Vec<ServiceKey> {
+        vec![ServiceKey::of::<ToolSink>(), ServiceKey::of::<Bridge>()]
+    }
+
+    async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
+        let (Some(sink), Some(bridge)) = (ctx.get::<ToolSink>(), ctx.get::<Bridge>()) else {
+            anyhow::bail!("core tools need the tool sink and bridge services");
+        };
+
+        push_core_tools(&sink, (*bridge).clone())?;
+
+        Ok(())
+    }
+}
+
+/// Pushes the built-in tool set into `sink`. The single place those tools are
+/// named; [`CoreToolsPlugin`] and `Agent::with_internal_tools` both use it.
+pub fn push_core_tools(sink: &ToolSink, bridge: Bridge) -> anyhow::Result<()> {
+    let file_buffers = FileBufferStore::default();
+
+    sink.push_with_presenter(AskTool::new(bridge), AskPresenter);
+    sink.push_with_presenter(ReadFileTool::new(file_buffers.clone()), ReadFilePresenter);
+    sink.push_with_presenter(WriteFileTool::new(file_buffers), WriteFilePresenter);
+    sink.push_with_presenter(FetchTool::new()?, FetchPresenter);
+    sink.push_with_presenter(GrepTool, GrepPresenter);
+    sink.push_with_presenter(EditTool, EditPresenter);
+    sink.push_with_presenter(BashTool::new(), BashPresenter);
+
+    Ok(())
+}
