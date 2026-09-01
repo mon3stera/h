@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{io::Write, sync::Arc};
 
 use clap::Parser;
 use h_core::{
@@ -14,6 +14,7 @@ use h_memory::{
     Store as MemoryStore,
     tool::{ReadPresenter, ReadTool, SearchPresenter, SearchTool, WritePresenter, WriteTool},
 };
+use nodus::Kernel;
 use tokio::sync::mpsc;
 
 mod bootstrap;
@@ -65,7 +66,7 @@ async fn main_loop(
     bootstrap: Bootstrap,
 ) -> anyhow::Result<()> {
     let (bridge, interaction_rx) = Bridge::new();
-    let (mut agent, context_window, mcp) =
+    let (mut agent, context_window, kernel) =
         build_agent(id.as_deref(), profile, bootstrap, bridge).await?;
     let bus_rx = agent.subscribe_view();
 
@@ -108,11 +109,10 @@ async fn main_loop(
     // done or finishing the turn it was in the middle of. Wait for it, both to
     // let that turn land in the archive and to surface a failed write.
     let worker = worker.await;
-    let mcp = mcp.close().await;
+    kernel.dispose().await;
 
     ui?;
     worker??;
-    mcp?;
 
     tracing::info!(event = "app.archived");
     Ok(())
@@ -126,14 +126,13 @@ async fn run_prompt(
     let (bridge, interaction_rx) = Bridge::new();
     drop(interaction_rx);
 
-    let (agent, _, mcp) = build_agent(None, profile, bootstrap, bridge).await?;
+    let (agent, _, kernel) = build_agent(None, profile, bootstrap, bridge).await?;
 
     tracing::info!(event = "app.ready", mode = "headless");
 
     let response = h_core::headless::run(agent, prompt).await;
-    let closed = mcp.close().await;
+    kernel.dispose().await;
     let response = response?;
-    closed?;
 
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(response.as_bytes())?;
@@ -148,13 +147,14 @@ async fn run_prompt(
 
 /// Builds a session up to, but not including, provider initialization. Callers
 /// can subscribe to the event stream they need before initialization emits its
-/// first events.
+/// first events. The returned [`nodus::Kernel`] owns the plugin-managed
+/// resources (MCP servers today); disposing it is the session teardown.
 pub(crate) async fn build_agent(
     id: Option<&str>,
     profile: Option<&str>,
     bootstrap: Bootstrap,
     bridge: Bridge,
-) -> anyhow::Result<(Agent<provider::Client>, usize, h_mcp::Runtime)> {
+) -> anyhow::Result<(Agent<provider::Client>, usize, Kernel)> {
     let mut config = Config::load().await?;
     config.select(profile)?;
     let (provider, provider_name) = match config.profile() {
@@ -258,28 +258,33 @@ pub(crate) async fn build_agent(
         }
     }
 
-    let mcp = h_mcp::Runtime::start(&mcp_config).await?;
-    let mcp_tool_count = match mcp.register(&mut agent) {
-        Ok(count) => count,
-        Err(error) => {
-            if let Err(close_error) = mcp.close().await {
-                tracing::warn!(
-                    event = "mcp.runtime.close.failed",
-                    error = close_error.to_string(),
-                );
-            }
+    let kernel = Kernel::new();
+    let root = kernel.root_ctx();
+    let sink = h_core::tool::ToolSink::new();
 
-            return Err(error);
-        }
-    };
+    // The MCP plugin starts reactively once both injected services exist;
+    // a failing server fails the plugin's fiber, and disposal closes
+    // whatever was already started.
+    root.provide(Arc::new(mcp_config)).await;
+    root.provide(Arc::new(sink.clone())).await;
 
-    tracing::info!(
-        event = "mcp.runtime.started",
-        server_count = mcp.server_count(),
-        tool_count = mcp_tool_count,
-    );
+    let mcp_fiber = root.register(h_mcp::McpPlugin);
 
-    Ok((agent, context_window, mcp))
+    if let Err(error) = mcp_fiber.wait_ready().await {
+        kernel.dispose().await;
+        return Err(error);
+    }
+
+    let tools = sink.take();
+    let mcp_tool_count = tools.len();
+
+    for tool in tools {
+        agent.register_tool_boxed(tool);
+    }
+
+    tracing::info!(event = "mcp.plugin.started", tool_count = mcp_tool_count);
+
+    Ok((agent, context_window, kernel))
 }
 
 /// A stable routing key for prompt caching, when the selected model supports

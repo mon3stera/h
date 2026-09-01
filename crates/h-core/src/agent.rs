@@ -141,7 +141,9 @@ impl TurnMetrics {
 
         self.settled_tokens = match self.usage.take() {
             Some(usage) => self.settled_tokens.map(|settled| {
-                settled.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens)
+                settled
+                    .saturating_add(usage.input_tokens)
+                    .saturating_add(usage.output_tokens)
             }),
             None => total,
         };
@@ -292,6 +294,11 @@ where
         T: DynTool + 'static,
     {
         self.tool.register(tool);
+        self
+    }
+
+    pub fn register_tool_boxed(&mut self, tool: Box<dyn DynTool>) -> &mut Self {
+        self.tool.register_boxed(tool);
         self
     }
 
@@ -531,11 +538,7 @@ where
         let messages = self.context.provider_messages().len();
         self.authoritative = Some(AuthoritativeSnapshot { tokens, messages });
 
-        tracing::info!(
-            event = "context.usage.authoritative",
-            tokens,
-            messages,
-        );
+        tracing::info!(event = "context.usage.authoritative", tokens, messages,);
     }
 
     /// Drops the measured base when the projection below it changes shape

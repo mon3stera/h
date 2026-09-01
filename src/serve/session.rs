@@ -22,7 +22,7 @@ use h_core::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    sync::{mpsc, oneshot, Mutex},
+    sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
 };
 
@@ -69,7 +69,7 @@ impl SessionBuilder for AgentSessionBuilder {
         bootstrap: Bootstrap,
         bridge: Bridge,
     ) -> anyhow::Result<SessionChannels> {
-        let (mut agent, context_window, mcp) =
+        let (mut agent, context_window, kernel) =
             crate::build_agent(id, profile, bootstrap, bridge).await?;
         let session_id = agent.session_id();
         let bus_rx = agent.subscribe_view();
@@ -88,19 +88,18 @@ impl SessionBuilder for AgentSessionBuilder {
             agent.run(command_rx).await;
 
             let archived = agent.archive().await;
-            let closed = mcp.close().await;
 
-            match (archived, closed) {
-                (Err(error), _) | (_, Err(error)) => {
-                    tracing::error!(
-                        event = "serve.session.teardown_failed",
-                        error_class = "session_teardown",
-                        error = error.to_string(),
-                    );
-                    Err(error)
-                }
-                _ => Ok(()),
+            kernel.dispose().await;
+
+            if let Err(error) = &archived {
+                tracing::error!(
+                    event = "serve.session.teardown_failed",
+                    error_class = "session_teardown",
+                    error = error.to_string(),
+                );
             }
+
+            archived
         });
 
         Ok(SessionChannels {
@@ -155,7 +154,11 @@ impl SessionManager {
             Ok(message) => message,
             Err(error) => {
                 tracing::warn!(event = "serve.parse_error", error = %error);
-                self.send(protocol::error_response(None, protocol::PARSE_ERROR, "parse error"));
+                self.send(protocol::error_response(
+                    None,
+                    protocol::PARSE_ERROR,
+                    "parse error",
+                ));
                 return Ok(false);
             }
         };
@@ -206,7 +209,11 @@ impl SessionManager {
                     error_class = "rpc_error",
                     error = %error.message,
                 );
-                self.send(protocol::error_response(Some(id), error.code, &error.message));
+                self.send(protocol::error_response(
+                    Some(id),
+                    error.code,
+                    &error.message,
+                ));
             }
         }
 
@@ -226,8 +233,9 @@ impl SessionManager {
 
     async fn resume(&mut self, params: &Value) -> anyhow::Result<Value> {
         let id = required_str(params, "session_id")?;
-        let (session_id, context_window) =
-            self.build_session(Some(id), None, Bootstrap::Default).await?;
+        let (session_id, context_window) = self
+            .build_session(Some(id), None, Bootstrap::Default)
+            .await?;
         Ok(json!({ "session_id": session_id, "context_window": context_window }))
     }
 
@@ -240,7 +248,12 @@ impl SessionManager {
         let (bridge, interaction_rx) = Bridge::new();
         let channels = self
             .builder
-            .build(id, profile.or(self.default_profile.as_deref()), bootstrap, bridge)
+            .build(
+                id,
+                profile.or(self.default_profile.as_deref()),
+                bootstrap,
+                bridge,
+            )
             .await?;
 
         let session_id = channels.session_id.clone();
@@ -344,10 +357,7 @@ impl SessionManager {
 
     async fn attach(&self, params: &Value) -> anyhow::Result<Value> {
         let id = required_str(params, "session_id")?;
-        let session = self
-            .sessions
-            .get(id)
-            .ok_or_else(|| session_not_found(id))?;
+        let session = self.sessions.get(id).ok_or_else(|| session_not_found(id))?;
 
         session
             .command_tx
@@ -363,12 +373,12 @@ impl SessionManager {
 
     async fn submit(&self, params: &Value) -> anyhow::Result<Value> {
         let id = required_str(params, "session_id")?;
-        let session = self
-            .sessions
-            .get(id)
-            .ok_or_else(|| session_not_found(id))?;
+        let session = self.sessions.get(id).ok_or_else(|| session_not_found(id))?;
 
-        let text = params.get("text").and_then(Value::as_str).unwrap_or_default();
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let mut images = Vec::new();
 
         if let Some(items) = params.get("images").and_then(Value::as_array) {
@@ -397,10 +407,7 @@ impl SessionManager {
 
     async fn cancel(&self, params: &Value) -> anyhow::Result<Value> {
         let id = required_str(params, "session_id")?;
-        let session = self
-            .sessions
-            .get(id)
-            .ok_or_else(|| session_not_found(id))?;
+        let session = self.sessions.get(id).ok_or_else(|| session_not_found(id))?;
 
         session
             .command_tx
@@ -413,13 +420,14 @@ impl SessionManager {
 
     async fn command(&self, params: &Value) -> anyhow::Result<Value> {
         let id = required_str(params, "session_id")?;
-        let session = self
-            .sessions
-            .get(id)
-            .ok_or_else(|| session_not_found(id))?;
+        let session = self.sessions.get(id).ok_or_else(|| session_not_found(id))?;
         let command = required_str(params, "command")?;
-        let command = h_core::command::Command::parse(command)
-            .ok_or_else(|| RpcError::new(protocol::INVALID_PARAMS, format!("unknown command {command}")))?;
+        let command = h_core::command::Command::parse(command).ok_or_else(|| {
+            RpcError::new(
+                protocol::INVALID_PARAMS,
+                format!("unknown command {command}"),
+            )
+        })?;
 
         session
             .command_tx
@@ -473,17 +481,16 @@ impl SessionManager {
 }
 
 fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::new(protocol::INVALID_PARAMS, format!("missing string field {key}")))
+    params.get(key).and_then(Value::as_str).ok_or_else(|| {
+        RpcError::new(
+            protocol::INVALID_PARAMS,
+            format!("missing string field {key}"),
+        )
+    })
 }
 
 fn session_not_found(id: &str) -> RpcError {
-    RpcError::new(
-        protocol::SESSION_NOT_FOUND,
-        format!("no live session {id}"),
-    )
+    RpcError::new(protocol::SESSION_NOT_FOUND, format!("no live session {id}"))
 }
 
 /// Coarse error mapping; the resume refusal message is stable enough to match.
@@ -498,11 +505,7 @@ fn map_error(error: anyhow::Error) -> RpcError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        path::PathBuf,
-        time::Duration,
-    };
+    use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
     use futures::stream;
     use h_core::{
@@ -516,7 +519,9 @@ mod tests {
 
     use super::*;
 
-    fn test_manager(rounds: Vec<Vec<ProviderSignal>>) -> (SessionManager, mpsc::UnboundedReceiver<String>, PathBuf) {
+    fn test_manager(
+        rounds: Vec<Vec<ProviderSignal>>,
+    ) -> (SessionManager, mpsc::UnboundedReceiver<String>, PathBuf) {
         let archive = std::env::temp_dir().join(format!("h-serve-test-{}", uuid::Uuid::new_v4()));
         let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
         let manager = SessionManager::new(
@@ -563,7 +568,8 @@ mod tests {
             ProviderSignal::TextDelta("hello from the fake".to_owned()),
             ProviderSignal::Completed {
                 reason: CompletedReason::Final,
-                    usage: None,            },
+                usage: None,
+            },
         ]]);
 
         manager
@@ -624,13 +630,15 @@ mod tests {
                 )),
                 ProviderSignal::Completed {
                     reason: CompletedReason::NeedCall,
-                        usage: None,                },
+                    usage: None,
+                },
             ],
             vec![
                 ProviderSignal::TextDelta("the user picked first".to_owned()),
                 ProviderSignal::Completed {
                     reason: CompletedReason::Final,
-                        usage: None,                },
+                    usage: None,
+                },
             ],
         ]);
 
@@ -638,11 +646,11 @@ mod tests {
             .handle(r#"{"jsonrpc":"2.0","id":1,"method":"session/create","params":{}}"#)
             .await
             .unwrap();
-        let session_id = next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]
-            ["session_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let session_id =
+            next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
 
         manager
             .handle(&format!(
@@ -680,18 +688,19 @@ mod tests {
             ProviderSignal::TextDelta("one turn".to_owned()),
             ProviderSignal::Completed {
                 reason: CompletedReason::Final,
-                    usage: None,            },
+                usage: None,
+            },
         ]]);
 
         manager
             .handle(r#"{"jsonrpc":"2.0","id":1,"method":"session/create","params":{}}"#)
             .await
             .unwrap();
-        let session_id = next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]
-            ["session_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let session_id =
+            next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
 
         manager
             .handle(&format!(
@@ -734,18 +743,19 @@ mod tests {
             ProviderSignal::TextDelta("the answer".to_owned()),
             ProviderSignal::Completed {
                 reason: CompletedReason::Final,
-                    usage: None,            },
+                usage: None,
+            },
         ]]);
 
         manager
             .handle(r#"{"jsonrpc":"2.0","id":1,"method":"session/create","params":{}}"#)
             .await
             .unwrap();
-        let session_id = next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]
-            ["session_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let session_id =
+            next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
 
         manager
             .handle(&format!(
@@ -791,18 +801,19 @@ mod tests {
             )),
             ProviderSignal::Completed {
                 reason: CompletedReason::NeedCall,
-                    usage: None,            },
+                usage: None,
+            },
         ]]);
 
         manager
             .handle(r#"{"jsonrpc":"2.0","id":1,"method":"session/create","params":{}}"#)
             .await
             .unwrap();
-        let session_id = next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]
-            ["session_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let session_id =
+            next_matching(&mut rx, |value| is_response_to(value, 1)).await["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
 
         manager
             .handle(&format!(

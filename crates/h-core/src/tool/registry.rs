@@ -1,4 +1,8 @@
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use super::{
     DefaultPresenter, DynTool, Presentation, Presenter, Summary, ToolCall, ToolCallResult,
@@ -12,6 +16,44 @@ struct RegisteredTool {
 
 pub struct ToolRegistry {
     tools: HashMap<String, RegisteredTool>,
+}
+
+/// A contribution-style tool collection: plugins push tools in, the host
+/// drains them into the agent's registry. Cloneable, so every plugin holds a
+/// handle to the same sink while it runs.
+#[derive(Clone, Default)]
+pub struct ToolSink {
+    tools: Arc<Mutex<Vec<Box<dyn DynTool>>>>,
+}
+
+impl ToolSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_boxed(&self, tool: Box<dyn DynTool>) {
+        self.tools
+            .lock()
+            .expect("tool sink lock poisoned")
+            .push(tool);
+    }
+
+    pub fn push(&self, tool: impl DynTool + 'static) {
+        self.push_boxed(Box::new(tool));
+    }
+
+    /// Drains every collected tool. Later pushes start a fresh batch.
+    pub fn take(&self) -> Vec<Box<dyn DynTool>> {
+        std::mem::take(&mut *self.tools.lock().expect("tool sink lock poisoned"))
+    }
+
+    pub fn len(&self) -> usize {
+        self.tools.lock().expect("tool sink lock poisoned").len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl ToolRegistry {
@@ -28,21 +70,23 @@ impl ToolRegistry {
         self.register_with_presenter(tool, DefaultPresenter)
     }
 
+    pub fn register_boxed(&mut self, tool: Box<dyn DynTool>) -> &mut Self {
+        self.insert_boxed(tool, Box::new(DefaultPresenter))
+    }
+
     pub fn register_with_presenter<T, P>(&mut self, tool: T, presenter: P) -> &mut Self
     where
         T: DynTool + 'static,
         P: Presenter + 'static,
     {
+        self.insert_boxed(Box::new(tool), Box::new(presenter))
+    }
+
+    fn insert_boxed(&mut self, tool: Box<dyn DynTool>, presenter: Box<dyn Presenter>) -> &mut Self {
         let name = tool.name().to_owned();
         let replaced = self
             .tools
-            .insert(
-                name.clone(),
-                RegisteredTool {
-                    tool: Box::new(tool),
-                    presenter: Box::new(presenter),
-                },
-            )
+            .insert(name.clone(), RegisteredTool { tool, presenter })
             .is_some();
 
         tracing::debug!(

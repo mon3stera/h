@@ -15,6 +15,7 @@ async-trait = "0.1.91"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.3", features = ["derive"] }
 h-core = { path = "crates/h-core" }
+nodus = { path = "../nodus" }
 h-mcp = { path = "crates/h-mcp" }
 h-memory = { path = "crates/h-memory" }
 h-tui = { path = "crates/h-tui" }

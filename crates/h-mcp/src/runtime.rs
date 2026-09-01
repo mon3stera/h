@@ -10,10 +10,10 @@ use serde_json::Value;
 
 use crate::{Client, Config, Server, Tool as RemoteTool};
 
-struct Connection {
-    id: String,
-    client: Client,
-    tools: Vec<RemoteTool>,
+pub(crate) struct Connection {
+    pub(crate) id: String,
+    pub(crate) client: Client,
+    pub(crate) tools: Vec<RemoteTool>,
 }
 
 pub struct Runtime {
@@ -88,7 +88,7 @@ impl Runtime {
 }
 
 impl Connection {
-    async fn start(id: &str, config: &Server) -> anyhow::Result<Self> {
+    pub(crate) async fn start(id: &str, config: &Server) -> anyhow::Result<Self> {
         tracing::info!(event = "mcp.server.starting", server_id = id);
 
         let client = Client::connect(config.stdio())
@@ -160,7 +160,7 @@ fn select_tools(
         .collect())
 }
 
-struct Tool {
+pub(crate) struct Tool {
     name: String,
     remote_name: String,
     description: String,
@@ -169,7 +169,7 @@ struct Tool {
 }
 
 impl Tool {
-    fn new(connection: &Connection, tool: &RemoteTool) -> anyhow::Result<Self> {
+    pub(crate) fn new(connection: &Connection, tool: &RemoteTool) -> anyhow::Result<Self> {
         let name = exposed_name(&connection.id, &tool.name)?;
         let description = match &tool.description {
             Some(description) => format!("MCP server {}: {description}", connection.id),
@@ -259,7 +259,7 @@ async fn close_connections(connections: &[Connection]) {
     }
 }
 
-async fn close_client(id: &str, client: &Client) {
+pub(crate) async fn close_client(id: &str, client: &Client) {
     if let Err(error) = client.close().await {
         tracing::warn!(
             event = "mcp.server.close.failed",
