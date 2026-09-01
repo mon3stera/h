@@ -174,7 +174,10 @@ pub fn supports_prompt_cache_key(model: &str) -> bool {
     let Some(rest) = model.strip_prefix("gpt-5.") else {
         return model.starts_with("gpt-6") || model.starts_with("gpt-7");
     };
-    let minor = rest.split(['.', '-']).next().and_then(|v| v.parse::<u32>().ok());
+    let minor = rest
+        .split(['.', '-'])
+        .next()
+        .and_then(|v| v.parse::<u32>().ok());
 
     minor.is_some_and(|minor| minor >= 6)
 }

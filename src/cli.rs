@@ -273,16 +273,18 @@ mod tests {
     fn profile_still_conflicts_with_instruction_resume_combinations() {
         // `--instruction` remains bound to new sessions even when a profile is
         // present, so the three-way combination is still rejected.
-        assert!(Args::try_parse_from([
-            "h",
-            "--profile",
-            "deepseek",
-            "--instruction",
-            "You are a focused reviewer.",
-            "--resume",
-            "01JQ2X",
-        ])
-        .is_err());
+        assert!(
+            Args::try_parse_from([
+                "h",
+                "--profile",
+                "deepseek",
+                "--instruction",
+                "You are a focused reviewer.",
+                "--resume",
+                "01JQ2X",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

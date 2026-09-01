@@ -567,7 +567,10 @@ struct BlockState {
 /// uncached portion, while cached reads and cache writes are reported in
 /// their own fields. All three together are what the provider processed.
 fn usage_input_tokens(usage: &Value) -> u64 {
-    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let input = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let cache_creation = usage
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64)

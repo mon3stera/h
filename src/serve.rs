@@ -38,13 +38,15 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         }
     });
 
-    line_tx.send(protocol::hello(env!("CARGO_PKG_VERSION"), std::process::id())).ok();
+    line_tx
+        .send(protocol::hello(
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+        ))
+        .ok();
 
-    let mut manager = SessionManager::new(
-        line_tx.clone(),
-        Box::new(AgentSessionBuilder),
-        args.profile,
-    );
+    let mut manager =
+        SessionManager::new(line_tx.clone(), Box::new(AgentSessionBuilder), args.profile);
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
