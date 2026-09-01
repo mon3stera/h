@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use h_core::{
     event::{AgentCommand, AgentViewEvent},
     input::{Image, UserInput},
-    interaction::{AskAnswer, Bridge, Request},
+    interaction::{AskAnswer, Request},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -26,7 +26,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{SessionHandles, bootstrap::Bootstrap};
+use crate::{SessionFrontend, SessionHandles, bootstrap::Bootstrap};
 
 use super::protocol::{self, RpcError};
 
@@ -41,6 +41,8 @@ pub struct SessionChannels {
     pub context_window: usize,
     pub command_tx: mpsc::Sender<AgentCommand>,
     pub bus_rx: mpsc::UnboundedReceiver<AgentViewEvent>,
+    /// The agent's ask requests, for the wire round trip.
+    pub interaction_rx: mpsc::Receiver<Request>,
     pub worker: JoinHandle<anyhow::Result<()>>,
 }
 
@@ -53,7 +55,6 @@ pub trait SessionBuilder: Send + Sync {
         id: Option<&str>,
         profile: Option<&str>,
         bootstrap: Bootstrap,
-        bridge: Bridge,
     ) -> anyhow::Result<SessionChannels>;
 }
 
@@ -67,17 +68,23 @@ impl SessionBuilder for AgentSessionBuilder {
         id: Option<&str>,
         profile: Option<&str>,
         bootstrap: Bootstrap,
-        bridge: Bridge,
     ) -> anyhow::Result<SessionChannels> {
         let SessionHandles {
             kernel,
             context_window,
             session_id,
+            done_rx,
+            frontend,
+        } = crate::build_session(id, profile, bootstrap, crate::Frontend::Serve).await?;
+
+        let SessionFrontend::Serve {
             command_tx,
             view_rx: bus_rx,
-            done_rx,
-            ..
-        } = crate::build_session(id, profile, bootstrap, bridge).await?;
+            interaction_rx,
+        } = frontend
+        else {
+            unreachable!("the serve frontend was requested");
+        };
 
         // The done slot carries the archive result after the session's command
         // channel closed; disposal afterwards reclaims the plugin resources.
@@ -105,6 +112,7 @@ impl SessionBuilder for AgentSessionBuilder {
             context_window,
             command_tx,
             bus_rx,
+            interaction_rx,
             worker,
         })
     }
@@ -243,16 +251,12 @@ impl SessionManager {
         profile: Option<&str>,
         bootstrap: Bootstrap,
     ) -> anyhow::Result<(String, usize)> {
-        let (bridge, interaction_rx) = Bridge::new();
         let channels = self
             .builder
-            .build(
-                id,
-                profile.or(self.default_profile.as_deref()),
-                bootstrap,
-                bridge,
-            )
+            .build(id, profile.or(self.default_profile.as_deref()), bootstrap)
             .await?;
+
+        let interaction_rx = channels.interaction_rx;
 
         let session_id = channels.session_id.clone();
         let context_window = channels.context_window;
@@ -516,6 +520,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use h_core::interaction::Bridge;
 
     fn test_manager(
         rounds: Vec<Vec<ProviderSignal>>,
@@ -849,8 +854,9 @@ mod tests {
             _id: Option<&str>,
             _profile: Option<&str>,
             _bootstrap: Bootstrap,
-            bridge: Bridge,
         ) -> anyhow::Result<SessionChannels> {
+            let (bridge, interaction_rx) = Bridge::new();
+
             let mut agent = Agent::new(ScriptedProvider {
                 rounds: self.rounds.clone(),
             });
@@ -872,6 +878,7 @@ mod tests {
                 context_window: 100_000,
                 command_tx,
                 bus_rx,
+                interaction_rx,
                 worker,
             })
         }

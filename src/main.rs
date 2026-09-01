@@ -4,7 +4,7 @@ use clap::Parser;
 use h_core::{
     agent::Agent,
     event::{AgentCommand, AgentViewEvent},
-    interaction::Bridge,
+    interaction::{Bridge, Request},
     loop_plugin::{
         AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
     },
@@ -66,22 +66,21 @@ async fn main_loop(
     profile: Option<&str>,
     bootstrap: Bootstrap,
 ) -> anyhow::Result<()> {
-    let (bridge, interaction_rx) = Bridge::new();
-
     let SessionHandles {
         kernel,
-        context_window,
-        prompts,
-        command_tx,
-        view_rx: bus_rx,
         done_rx,
+        frontend,
         ..
-    } = build_session(id.as_deref(), profile, bootstrap, bridge).await?;
+    } = build_session(id.as_deref(), profile, bootstrap, Frontend::Tui).await?;
+
+    let SessionFrontend::Tui { ui_rx } = frontend else {
+        unreachable!("the TUI frontend was requested");
+    };
 
     tracing::info!(event = "app.ready", mode = "interactive");
 
-    // Quitting the UI drops the last command sender, so the loop is either
-    // done or finishing the turn it was in the middle of; the done slot then
+    // Quitting the TUI drops the command channel, so the loop is either done
+    // or finishing the turn it was in the middle of; the done slot then
     // carries the archive result. Disposing afterwards reclaims the rest.
     let worker = tokio::spawn(async move {
         let archived = match done_rx.await {
@@ -94,7 +93,11 @@ async fn main_loop(
         archived
     });
 
-    let ui = h_tui::app::run(command_tx, bus_rx, interaction_rx, prompts, context_window).await;
+    // The TUI plugin reports the app's exit status through its done slot.
+    let ui = match ui_rx.await {
+        Ok(result) => result,
+        Err(error) => Err(anyhow::anyhow!(error.to_string())),
+    };
 
     tracing::info!(event = "app.ui.closed");
 
@@ -112,10 +115,7 @@ async fn run_prompt(
     profile: Option<&str>,
     bootstrap: Bootstrap,
 ) -> anyhow::Result<()> {
-    let (bridge, interaction_rx) = Bridge::new();
-    drop(interaction_rx);
-
-    let (agent, kernel) = build_headless(profile, bootstrap, bridge).await?;
+    let (agent, kernel) = build_headless(profile, bootstrap).await?;
 
     tracing::info!(event = "app.ready", mode = "headless");
 
@@ -263,17 +263,40 @@ async fn build_tool_kernel(
     })
 }
 
+/// Which frontend a session assembles for.
+#[derive(Clone, Copy)]
+pub(crate) enum Frontend {
+    /// The interactive terminal UI, running as a kernel plugin.
+    Tui,
+    /// A serve protocol session, driven by a remote client.
+    Serve,
+}
+
+/// The frontend-specific handles a session hands its host.
+pub(crate) enum SessionFrontend {
+    /// The TUI plugin owns the command channel and the ask bridge; the host
+    /// only awaits the app's exit status.
+    Tui {
+        ui_rx: oneshot::Receiver<anyhow::Result<()>>,
+    },
+    /// The host drives the command channel, subscribes the view events, and
+    /// forwards the ask requests over the protocol.
+    Serve {
+        command_tx: mpsc::Sender<AgentCommand>,
+        view_rx: mpsc::UnboundedReceiver<AgentViewEvent>,
+        interaction_rx: mpsc::Receiver<Request>,
+    },
+}
+
 /// What an assembled session hands its host. The loop itself runs inside the
-/// kernel's agent-loop plugin; the host subscribes to the view events, drives
-/// the command channel, and awaits the done slot for the archive result.
+/// kernel's agent-loop plugin; the done slot resolves with the archive result
+/// after the session's command channel closed.
 pub(crate) struct SessionHandles {
     pub kernel: Kernel,
     pub context_window: usize,
     pub session_id: String,
-    pub prompts: Vec<String>,
-    pub command_tx: mpsc::Sender<AgentCommand>,
-    pub view_rx: mpsc::UnboundedReceiver<AgentViewEvent>,
     pub done_rx: oneshot::Receiver<anyhow::Result<()>>,
+    pub frontend: SessionFrontend,
 }
 
 /// Assembles one interactive session: the tool kernel plus the agent-loop
@@ -283,8 +306,10 @@ pub(crate) async fn build_session(
     id: Option<&str>,
     profile: Option<&str>,
     bootstrap: Bootstrap,
-    bridge: Bridge,
+    frontend: Frontend,
 ) -> anyhow::Result<SessionHandles> {
+    let (bridge, interaction_rx) = Bridge::new();
+
     let SelectedProfile {
         provider,
         context_window,
@@ -319,6 +344,7 @@ pub(crate) async fn build_session(
     let loop_fiber = root.register(AgentLoopPlugin::new(
         provider,
         LoopParams {
+            context_window,
             auto_compact_token_limit,
             tool_summary_turn_interval,
             rebroadcast_on_start,
@@ -346,7 +372,7 @@ pub(crate) async fn build_session(
         .get::<h_core::loop_plugin::LoopDone>()
         .ok_or_else(|| anyhow::anyhow!("the loop plugin did not publish the done slot"))?;
 
-    let view_rx = view_events.0.subscribe();
+    let session_id = info.session_id.clone();
 
     let done_rx = done
         .0
@@ -355,17 +381,46 @@ pub(crate) async fn build_session(
         .take()
         .ok_or_else(|| anyhow::anyhow!("the loop completion slot is missing"))?;
 
-    // The view events are subscribed; the loop may now initialize and run.
+    // The frontend plugin starts only after the loop is ready, so a failing
+    // session errors out before the TUI ever takes over the terminal.
+    let frontend = match frontend {
+        Frontend::Tui => {
+            let tui = root.register(h_tui::TuiPlugin::new(command_tx, interaction_rx));
+
+            if let Err(error) = tui.wait_ready().await {
+                kernel.dispose().await;
+                return Err(error);
+            }
+
+            let tui_lens = tui.ctx();
+            let ui = tui_lens
+                .get::<h_tui::UiDone>()
+                .ok_or_else(|| anyhow::anyhow!("the TUI plugin did not publish its done slot"))?;
+
+            let ui_rx =
+                ui.0.lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("the TUI done slot is missing"))?;
+
+            SessionFrontend::Tui { ui_rx }
+        }
+        Frontend::Serve => SessionFrontend::Serve {
+            command_tx,
+            view_rx: view_events.0.subscribe(),
+            interaction_rx,
+        },
+    };
+
+    // Every frontend is wired; the loop may now initialize and run.
     start_tx.send(()).ok();
 
     Ok(SessionHandles {
         kernel,
         context_window,
-        session_id: info.session_id.clone(),
-        prompts: info.prompts.clone(),
-        command_tx,
-        view_rx,
+        session_id,
         done_rx,
+        frontend,
     })
 }
 
@@ -374,8 +429,10 @@ pub(crate) async fn build_session(
 async fn build_headless(
     profile: Option<&str>,
     bootstrap: Bootstrap,
-    bridge: Bridge,
 ) -> anyhow::Result<(Agent<provider::Client>, Kernel)> {
+    let (bridge, interaction_rx) = Bridge::new();
+    drop(interaction_rx);
+
     let SelectedProfile {
         provider,
         auto_compact_token_limit,

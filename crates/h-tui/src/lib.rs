@@ -22,6 +22,9 @@ pub mod command;
 pub mod highlight;
 pub mod input;
 pub mod markdown;
+pub mod plugin;
+
+pub use plugin::{TuiPlugin, UiDone};
 pub mod resume;
 pub mod text;
 pub mod tool;

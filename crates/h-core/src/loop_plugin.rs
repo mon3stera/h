@@ -45,10 +45,12 @@ pub struct ViewEvents(pub Arc<EventBus<AgentViewEvent>>);
 /// The loop's internal agent-event bus, for non-view instrumentation.
 pub struct AgentEventsBus(pub Arc<EventBus<AgentEvent>>);
 
-/// What the session is called and what prompts it remembers.
+/// What the session is called, what prompts it remembers, and how large its
+/// context window is — what a frontend needs to render the session.
 pub struct SessionInfo {
     pub session_id: String,
     pub prompts: Vec<String>,
+    pub context_window: usize,
 }
 
 /// The loop's completion slot: the receiver resolves with the archive result
@@ -58,6 +60,7 @@ pub struct LoopDone(pub Arc<tokio::sync::Mutex<Option<oneshot::Receiver<anyhow::
 /// Loop construction parameters the host reads from its configuration.
 #[derive(Clone)]
 pub struct LoopParams {
+    pub context_window: usize,
     pub auto_compact_token_limit: usize,
     pub tool_summary_turn_interval: NonZeroUsize,
     /// Replay the whole conversation onto the view bus right after startup,
@@ -143,6 +146,7 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         ctx.provide(Arc::new(SessionInfo {
             session_id: agent.session_id(),
             prompts: agent.prompts(),
+            context_window: self.params.context_window,
         }))
         .await;
 
@@ -282,6 +286,7 @@ mod tests {
                 requests: AtomicUsize::new(0),
             },
             LoopParams {
+                context_window: 100_000,
                 auto_compact_token_limit: usize::MAX,
                 tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
                 rebroadcast_on_start: false,
@@ -351,6 +356,7 @@ mod tests {
                 requests: AtomicUsize::new(0),
             },
             LoopParams {
+                context_window: 100_000,
                 auto_compact_token_limit: usize::MAX,
                 tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
                 rebroadcast_on_start: false,

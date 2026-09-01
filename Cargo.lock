@@ -2709,6 +2709,7 @@ dependencies = [
  "futures",
  "h-core",
  "image",
+ "nodus",
  "pulldown-cmark",
  "ratatui",
  "ratatui-image",
