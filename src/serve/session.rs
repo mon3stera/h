@@ -26,7 +26,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::bootstrap::Bootstrap;
+use crate::{SessionHandles, bootstrap::Bootstrap};
 
 use super::protocol::{self, RpcError};
 
@@ -69,25 +69,23 @@ impl SessionBuilder for AgentSessionBuilder {
         bootstrap: Bootstrap,
         bridge: Bridge,
     ) -> anyhow::Result<SessionChannels> {
-        let (mut agent, context_window, kernel) =
-            crate::build_agent(id, profile, bootstrap, bridge).await?;
-        let session_id = agent.session_id();
-        let bus_rx = agent.subscribe_view();
+        let SessionHandles {
+            kernel,
+            context_window,
+            session_id,
+            command_tx,
+            view_rx: bus_rx,
+            done_rx,
+            ..
+        } = crate::build_session(id, profile, bootstrap, bridge).await?;
 
-        agent.initialize()?;
-
-        // A resumed session replays its history so a fresh frontend sees the
-        // whole conversation, exactly like the TUI does on startup.
-        if id.is_some() {
-            agent.rebroadcast_all_view();
-        }
-
-        let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
-
+        // The done slot carries the archive result after the session's command
+        // channel closed; disposal afterwards reclaims the plugin resources.
         let worker = tokio::spawn(async move {
-            agent.run(command_rx).await;
-
-            let archived = agent.archive().await;
+            let archived = match done_rx.await {
+                Ok(result) => result,
+                Err(error) => Err(anyhow::anyhow!(error.to_string())),
+            };
 
             kernel.dispose().await;
 

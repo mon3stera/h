@@ -7,6 +7,7 @@ pub mod event;
 pub mod headless;
 pub mod input;
 pub mod interaction;
+pub mod loop_plugin;
 pub mod pipeline;
 pub mod plugin;
 pub mod provider;

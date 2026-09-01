@@ -1,0 +1,382 @@
+//! The agent loop as a nodus plugin.
+//!
+//! [`AgentLoopPlugin`] owns the [`Agent`]: its apply builds the agent from the
+//! contributed tool sink, runs the host-supplied bootstrap, then — once the
+//! host fires the start signal — initializes, drives the command loop, and
+//! archives the session. The completion result reaches the host through the
+//! [`LoopDone`] slot.
+//!
+//! The plugin publishes its services (view events, session info, the done
+//! slot) in its own realm. The host reads them through the registering
+//! fiber's context — `fiber.ctx()` — because services flow downward through
+//! the realm tree, never upward.
+
+use std::{
+    num::NonZeroUsize,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use futures::future::BoxFuture;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    agent::Agent,
+    bus::EventBus,
+    event::{AgentCommand, AgentEvent, AgentViewEvent},
+    provider::Provider,
+    tool::ToolSink,
+};
+use nodus::{Ctx, Plugin, ServiceKey};
+
+/// The command channel the host drives the loop with. The host owns the
+/// sender; the plugin takes the receiver out when the loop starts.
+pub struct LoopCommands(pub Arc<tokio::sync::Mutex<Option<mpsc::Receiver<AgentCommand>>>>);
+
+/// The start signal. The loop initializes and runs only after the host fires
+/// it, so the host can subscribe to the view events first and miss nothing.
+/// If the host drops the sender instead, the session is abandoned and the
+/// done slot reports an error.
+pub struct LoopStart(pub Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>);
+
+/// The loop's view-event bus, for frontends to subscribe to.
+pub struct ViewEvents(pub Arc<EventBus<AgentViewEvent>>);
+
+/// The loop's internal agent-event bus, for non-view instrumentation.
+pub struct AgentEventsBus(pub Arc<EventBus<AgentEvent>>);
+
+/// What the session is called and what prompts it remembers.
+pub struct SessionInfo {
+    pub session_id: String,
+    pub prompts: Vec<String>,
+}
+
+/// The loop's completion slot: the receiver resolves with the archive result
+/// after the command channel closed and the session was archived.
+pub struct LoopDone(pub Arc<tokio::sync::Mutex<Option<oneshot::Receiver<anyhow::Result<()>>>>>);
+
+/// Loop construction parameters the host reads from its configuration.
+#[derive(Clone)]
+pub struct LoopParams {
+    pub auto_compact_token_limit: usize,
+    pub tool_summary_turn_interval: NonZeroUsize,
+    /// Replay the whole conversation onto the view bus right after startup,
+    /// so a frontend attaching to a resumed session sees the full transcript.
+    pub rebroadcast_on_start: bool,
+    /// Where sessions archive. `None` keeps the agent's default location.
+    pub archive_dir: Option<PathBuf>,
+}
+
+/// The host-supplied session bootstrap: resume, prompts, workspace info. The
+/// future may borrow the agent for its duration.
+pub type LoopBootstrap<P> =
+    Box<dyn for<'a> FnOnce(&'a mut Agent<P>) -> BoxFuture<'a, anyhow::Result<()>> + Send>;
+
+/// Runs the main agent loop on its own fiber.
+pub struct AgentLoopPlugin<P: Provider> {
+    provider: Mutex<Option<P>>,
+    params: LoopParams,
+    bootstrap: Mutex<Option<LoopBootstrap<P>>>,
+}
+
+impl<P: Provider> AgentLoopPlugin<P> {
+    pub fn new(provider: P, params: LoopParams, bootstrap: LoopBootstrap<P>) -> Self {
+        Self {
+            provider: Mutex::new(Some(provider)),
+            params,
+            bootstrap: Mutex::new(Some(bootstrap)),
+        }
+    }
+}
+
+#[nodus::async_trait]
+impl<P: Provider> Plugin for AgentLoopPlugin<P> {
+    fn name(&self) -> &str {
+        "agent-loop"
+    }
+
+    fn inject(&self) -> Vec<ServiceKey> {
+        vec![
+            ServiceKey::of::<ToolSink>(),
+            ServiceKey::of::<LoopCommands>(),
+            ServiceKey::of::<LoopStart>(),
+        ]
+    }
+
+    async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
+        let (Some(sink), Some(commands), Some(start)) = (
+            ctx.get::<ToolSink>(),
+            ctx.get::<LoopCommands>(),
+            ctx.get::<LoopStart>(),
+        ) else {
+            anyhow::bail!("the agent loop needs the tool sink, command channel, and start signal");
+        };
+
+        let (Some(provider), Some(bootstrap)) = (
+            self.provider.lock().expect("provider lock poisoned").take(),
+            self.bootstrap
+                .lock()
+                .expect("bootstrap lock poisoned")
+                .take(),
+        ) else {
+            anyhow::bail!("the agent loop plugin cannot start twice");
+        };
+
+        let mut agent = Agent::new(provider);
+        agent
+            .with_auto_compact_token_limit(self.params.auto_compact_token_limit)
+            .with_tool_summary_turn_interval(self.params.tool_summary_turn_interval);
+
+        if let Some(directory) = &self.params.archive_dir {
+            agent.with_archive_dir(directory);
+        }
+
+        agent.adopt_tools(&sink);
+        bootstrap(&mut agent).await?;
+
+        let (done_tx, done_rx) = oneshot::channel();
+
+        ctx.provide(Arc::new(ViewEvents(agent.view_events()))).await;
+        ctx.provide(Arc::new(AgentEventsBus(agent.agent_events())))
+            .await;
+
+        ctx.provide(Arc::new(SessionInfo {
+            session_id: agent.session_id(),
+            prompts: agent.prompts(),
+        }))
+        .await;
+
+        ctx.provide(Arc::new(LoopDone(Arc::new(tokio::sync::Mutex::new(Some(
+            done_rx,
+        ))))))
+        .await;
+
+        let params = self.params.clone();
+        let commands = commands.0.clone();
+        let start = start.0.clone();
+
+        ctx.spawn(async move {
+            let Some(start) = start.lock().await.take() else {
+                return;
+            };
+
+            if start.await.is_err() {
+                let _ = done_tx.send(Err(anyhow::anyhow!("the session start signal was dropped")));
+                return;
+            }
+
+            let Some(command_rx) = commands.lock().await.take() else {
+                let _ = done_tx.send(Err(anyhow::anyhow!(
+                    "the agent loop command channel is missing"
+                )));
+                return;
+            };
+
+            if let Err(error) = agent.initialize() {
+                let _ = done_tx.send(Err(error));
+                return;
+            }
+
+            if params.rebroadcast_on_start {
+                agent.rebroadcast_all_view();
+            }
+
+            agent.run(command_rx).await;
+
+            let archived = agent.archive().await;
+
+            if let Err(error) = &archived {
+                tracing::error!(
+                    event = "agent.archive.failed",
+                    operation = "archive",
+                    error_class = "archive_error",
+                    error = error.to_string(),
+                );
+            }
+
+            let _ = done_tx.send(archived);
+        });
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use futures::stream;
+
+    use super::*;
+    use crate::{
+        context::Message,
+        event::{CompletedReason, ProviderSignal},
+        input::UserInput,
+        tool::ToolDefinition,
+    };
+    use nodus::Kernel;
+
+    /// Streams one short final response.
+    struct TextProvider {
+        requests: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for TextProvider {
+        fn model(&self) -> &str {
+            "test-model"
+        }
+
+        fn thinking_effort(&self) -> Option<&str> {
+            None
+        }
+
+        fn define_tools(&mut self, _specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn stream(
+            &self,
+            _input: &[Message],
+        ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+            let request = self
+                .requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            let signals = match request {
+                0 => vec![
+                    ProviderSignal::TextDelta("hello".to_owned()),
+                    ProviderSignal::Completed {
+                        reason: CompletedReason::Final,
+                        usage: None,
+                    },
+                ],
+                _ => Vec::new(),
+            };
+
+            Ok(Box::pin(stream::iter(signals.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_loop_completes_and_publishes_its_services() {
+        let kernel = Kernel::new();
+        let root = kernel.root_ctx();
+
+        let sink = ToolSink::new();
+        let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
+        let (start_tx, start_rx) = oneshot::channel();
+
+        root.provide(Arc::new(sink.clone())).await;
+        root.provide(Arc::new(LoopCommands(Arc::new(tokio::sync::Mutex::new(
+            Some(command_rx),
+        )))))
+        .await;
+        root.provide(Arc::new(LoopStart(Arc::new(tokio::sync::Mutex::new(
+            Some(start_rx),
+        )))))
+        .await;
+
+        let plugin = AgentLoopPlugin::new(
+            TextProvider {
+                requests: AtomicUsize::new(0),
+            },
+            LoopParams {
+                auto_compact_token_limit: usize::MAX,
+                tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
+                rebroadcast_on_start: false,
+                archive_dir: None,
+            },
+            Box::new(|_agent| Box::pin(async { Ok(()) })),
+        );
+
+        let loop_fiber = root.register(plugin);
+        loop_fiber.wait_ready().await.expect("the loop starts");
+
+        // The host reads the plugin's services through the fiber's lens.
+        let lens = loop_fiber.ctx();
+        let view = lens.get::<ViewEvents>().expect("view events published");
+        let done = lens.get::<LoopDone>().expect("done slot published");
+        let info = lens.get::<SessionInfo>().expect("session info published");
+
+        assert!(!info.session_id.is_empty());
+
+        let mut events = view.0.subscribe();
+
+        start_tx.send(()).expect("the loop still waits for start");
+        command_tx
+            .send(AgentCommand::Prompt(UserInput::from("hi")))
+            .await
+            .expect("the loop still reads commands");
+        drop(command_tx);
+
+        let done_rx = done.0.lock().await.take().expect("done receiver");
+        done_rx
+            .await
+            .expect("the loop reports its completion")
+            .expect("the session archives cleanly");
+
+        let mut saw_text = false;
+
+        while let Ok(event) = events.try_recv() {
+            saw_text |= matches!(event, AgentViewEvent::TextDelta(_));
+        }
+
+        assert!(saw_text, "the response reached the view bus");
+
+        kernel.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_start_signal_abandons_the_session_with_an_error() {
+        let kernel = Kernel::new();
+        let root = kernel.root_ctx();
+
+        let sink = ToolSink::new();
+        let (_command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
+        let (start_tx, start_rx) = oneshot::channel();
+
+        root.provide(Arc::new(sink.clone())).await;
+        root.provide(Arc::new(LoopCommands(Arc::new(tokio::sync::Mutex::new(
+            Some(command_rx),
+        )))))
+        .await;
+        root.provide(Arc::new(LoopStart(Arc::new(tokio::sync::Mutex::new(
+            Some(start_rx),
+        )))))
+        .await;
+
+        let plugin = AgentLoopPlugin::new(
+            TextProvider {
+                requests: AtomicUsize::new(0),
+            },
+            LoopParams {
+                auto_compact_token_limit: usize::MAX,
+                tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
+                rebroadcast_on_start: false,
+                archive_dir: None,
+            },
+            Box::new(|_agent| Box::pin(async { Ok(()) })),
+        );
+
+        let loop_fiber = root.register(plugin);
+        loop_fiber.wait_ready().await.expect("the loop starts");
+
+        let done = loop_fiber
+            .ctx()
+            .get::<LoopDone>()
+            .expect("done slot published");
+
+        drop(start_tx);
+
+        let done_rx = done.0.lock().await.take().expect("done receiver");
+        let error = done_rx
+            .await
+            .expect("the loop reports its completion")
+            .expect_err("a dropped start signal must not archive a session");
+
+        assert!(error.to_string().contains("start signal"));
+
+        kernel.dispose().await;
+    }
+}

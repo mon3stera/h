@@ -238,8 +238,8 @@ struct AuthoritativeSnapshot {
 }
 
 pub struct Agent<P> {
-    event_bus: EventBus<AgentEvent>,
-    view_bus: EventBus<AgentViewEvent>,
+    event_bus: Arc<EventBus<AgentEvent>>,
+    view_bus: Arc<EventBus<AgentViewEvent>>,
     context: Context,
     tool: Arc<ToolRegistry>,
     provider: Arc<P>,
@@ -266,8 +266,8 @@ where
         context.set_identity(provider.identity());
 
         Self {
-            event_bus: EventBus::new(),
-            view_bus: EventBus::new(),
+            event_bus: Arc::new(EventBus::new()),
+            view_bus: Arc::new(EventBus::new()),
             context,
             tool: Arc::new(ToolRegistry::new()),
             provider: Arc::new(provider),
@@ -345,6 +345,18 @@ where
 
     pub fn subscribe_view(&self) -> UnboundedReceiver<AgentViewEvent> {
         self.view_bus.subscribe()
+    }
+
+    /// The view-event bus, for a host that needs the bus itself: the loop
+    /// plugin publishes it as the session's
+    /// [`ViewEvents`](crate::loop_plugin::ViewEvents) service.
+    pub fn view_events(&self) -> Arc<EventBus<AgentViewEvent>> {
+        Arc::clone(&self.view_bus)
+    }
+
+    /// The internal agent-event bus.
+    pub fn agent_events(&self) -> Arc<EventBus<AgentEvent>> {
+        Arc::clone(&self.event_bus)
     }
 
     /// Adopts every tool contributed to `sink` into the registry. This is how

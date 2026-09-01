@@ -3,16 +3,20 @@ use std::{io::Write, sync::Arc};
 use clap::Parser;
 use h_core::{
     agent::Agent,
-    event::AgentCommand,
+    event::{AgentCommand, AgentViewEvent},
     interaction::Bridge,
+    loop_plugin::{
+        AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
+    },
     provider::{
         anthropic::{AnthropicProvider, AnthropicProviderConfig},
         openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
     },
+    tool::ToolSink,
 };
 use h_memory::Store as MemoryStore;
 use nodus::Kernel;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 mod bootstrap;
 mod cli;
@@ -63,50 +67,38 @@ async fn main_loop(
     bootstrap: Bootstrap,
 ) -> anyhow::Result<()> {
     let (bridge, interaction_rx) = Bridge::new();
-    let (mut agent, context_window, kernel) =
-        build_agent(id.as_deref(), profile, bootstrap, bridge).await?;
-    let bus_rx = agent.subscribe_view();
 
-    agent.initialize()?;
-
-    // After `initialize`, so the banner is on screen before the history under it.
-    if id.is_some() {
-        agent.rebroadcast_all_view();
-    }
-
-    // Taken before the agent moves into the worker: a resumed session's prompts
-    // seed the prompt box so they can be recalled.
-    let history = agent.prompts();
-
-    let (commands, command_rx) = mpsc::channel::<AgentCommand>(8);
+    let SessionHandles {
+        kernel,
+        context_window,
+        prompts,
+        command_tx,
+        view_rx: bus_rx,
+        done_rx,
+        ..
+    } = build_session(id.as_deref(), profile, bootstrap, bridge).await?;
 
     tracing::info!(event = "app.ready", mode = "interactive");
 
+    // Quitting the UI drops the last command sender, so the loop is either
+    // done or finishing the turn it was in the middle of; the done slot then
+    // carries the archive result. Disposing afterwards reclaims the rest.
     let worker = tokio::spawn(async move {
-        agent.run(command_rx).await;
+        let archived = match done_rx.await {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::anyhow!(error.to_string())),
+        };
 
-        let archived = agent.archive().await;
-        if let Err(error) = &archived {
-            tracing::error!(
-                event = "agent.archive.failed",
-                operation = "archive",
-                error_class = "archive_error",
-                error = error.to_string(),
-            );
-        }
+        kernel.dispose().await;
 
         archived
     });
 
-    let ui = h_tui::app::run(commands, bus_rx, interaction_rx, history, context_window).await;
+    let ui = h_tui::app::run(command_tx, bus_rx, interaction_rx, prompts, context_window).await;
 
     tracing::info!(event = "app.ui.closed");
 
-    // Quitting the UI dropped the last command sender, so the worker is either
-    // done or finishing the turn it was in the middle of. Wait for it, both to
-    // let that turn land in the archive and to surface a failed write.
     let worker = worker.await;
-    kernel.dispose().await;
 
     ui?;
     worker??;
@@ -123,7 +115,7 @@ async fn run_prompt(
     let (bridge, interaction_rx) = Bridge::new();
     drop(interaction_rx);
 
-    let (agent, _, kernel) = build_agent(None, profile, bootstrap, bridge).await?;
+    let (agent, kernel) = build_headless(profile, bootstrap, bridge).await?;
 
     tracing::info!(event = "app.ready", mode = "headless");
 
@@ -142,18 +134,20 @@ async fn run_prompt(
     Ok(())
 }
 
-/// Builds a session up to, but not including, provider initialization. Callers
-/// can subscribe to the event stream they need before initialization emits its
-/// first events. The returned [`nodus::Kernel`] owns the plugin-managed
-/// resources (MCP servers today); disposing it is the session teardown.
-pub(crate) async fn build_agent(
-    id: Option<&str>,
-    profile: Option<&str>,
-    bootstrap: Bootstrap,
-    bridge: Bridge,
-) -> anyhow::Result<(Agent<provider::Client>, usize, Kernel)> {
+/// The provider and loop parameters selected from the configuration, before
+/// any kernel exists.
+struct SelectedProfile {
+    provider: provider::Client,
+    context_window: usize,
+    auto_compact_token_limit: usize,
+    tool_summary_turn_interval: std::num::NonZeroUsize,
+    mcp_config: h_mcp::Config,
+}
+
+async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile> {
     let mut config = Config::load().await?;
     config.select(profile)?;
+
     let (provider, provider_name) = match config.profile() {
         ProfileConfig::OpenAI(openai) => {
             let mut openai_config = OpenAIProviderConfig::new(
@@ -192,12 +186,14 @@ pub(crate) async fn build_agent(
             )
         }
     };
-    let (context_window, auto_compact_token_limit, tool_summary_turn_interval, mcp_config) = (
-        config.context_window(),
-        config.auto_compact_token_limit(),
-        config.tool_summary_turn_interval(),
-        config.mcp().clone(),
-    );
+
+    let selected = SelectedProfile {
+        provider,
+        context_window: config.context_window(),
+        auto_compact_token_limit: config.auto_compact_token_limit(),
+        tool_summary_turn_interval: config.tool_summary_turn_interval(),
+        mcp_config: config.mcp().clone(),
+    };
 
     tracing::info!(
         event = "config.loaded",
@@ -205,26 +201,31 @@ pub(crate) async fn build_agent(
         profile_name = provider_name,
         model = config.model(),
         compact_model = config.compact_model(),
-        context_window,
-        auto_compact_token_limit,
-        tool_summary_turn_interval = tool_summary_turn_interval.get(),
+        context_window = selected.context_window,
+        auto_compact_token_limit = selected.auto_compact_token_limit,
+        tool_summary_turn_interval = selected.tool_summary_turn_interval.get(),
     );
 
     // The provider owns its copied credential now; do not keep a second copy
     // in the parsed configuration for the lifetime of the session.
     drop(config);
 
-    let mut agent = Agent::new(provider);
-    agent
-        .with_auto_compact_token_limit(auto_compact_token_limit)
-        .with_tool_summary_turn_interval(tool_summary_turn_interval);
+    Ok(selected)
+}
 
+/// One kernel with the tool plugins running: the sink, bridge, and MCP
+/// configuration provided, core/memory/MCP plugins ready. The second return
+/// value is the memory plugin's lens — it publishes the store in its own
+/// realm, and services flow downward through the realm tree, never upward, so
+/// the host reads them through the plugin fiber's context.
+async fn build_tool_kernel(
+    bridge: Bridge,
+    mcp_config: h_mcp::Config,
+) -> anyhow::Result<(Kernel, nodus::Ctx, ToolSink)> {
     let kernel = Kernel::new();
     let root = kernel.root_ctx();
-    let sink = h_core::tool::ToolSink::new();
+    let sink = ToolSink::new();
 
-    // Host-provided services: the tool sink plugins contribute into, the
-    // interaction bridge for the ask tool, and the MCP server configuration.
     root.provide(Arc::new(sink.clone())).await;
     root.provide(Arc::new(bridge)).await;
     root.provide(Arc::new(mcp_config)).await;
@@ -237,18 +238,172 @@ pub(crate) async fn build_agent(
         root.register(h_memory::MemoryPlugin),
         root.register(h_mcp::McpPlugin),
     );
-    for fiber in [core, memory_plugin, mcp] {
+
+    for fiber in [&core, &memory_plugin, &mcp] {
         if let Err(error) = fiber.wait_ready().await {
             kernel.dispose().await;
             return Err(error);
         }
     }
 
-    // The memory plugin provides the store; the bootstrap reads its snapshot.
-    let memory = root
+    let memory_lens = memory_plugin.ctx();
+
+    tracing::info!(event = "agent.plugins.ready");
+
+    Ok((kernel, memory_lens, sink))
+}
+
+/// What an assembled session hands its host. The loop itself runs inside the
+/// kernel's agent-loop plugin; the host subscribes to the view events, drives
+/// the command channel, and awaits the done slot for the archive result.
+pub(crate) struct SessionHandles {
+    pub kernel: Kernel,
+    pub context_window: usize,
+    pub session_id: String,
+    pub prompts: Vec<String>,
+    pub command_tx: mpsc::Sender<AgentCommand>,
+    pub view_rx: mpsc::UnboundedReceiver<AgentViewEvent>,
+    pub done_rx: oneshot::Receiver<anyhow::Result<()>>,
+}
+
+/// Assembles one interactive session: the tool kernel plus the agent-loop
+/// plugin, ready to run. The view events are subscribed before the start
+/// signal fires, so nothing the loop broadcasts is lost.
+pub(crate) async fn build_session(
+    id: Option<&str>,
+    profile: Option<&str>,
+    bootstrap: Bootstrap,
+    bridge: Bridge,
+) -> anyhow::Result<SessionHandles> {
+    let SelectedProfile {
+        provider,
+        context_window,
+        auto_compact_token_limit,
+        tool_summary_turn_interval,
+        mcp_config,
+    } = select_profile(profile).await?;
+
+    let (kernel, memory_lens, _sink) = build_tool_kernel(bridge, mcp_config).await?;
+
+    let memory = memory_lens
         .get::<MemoryStore>()
         .ok_or_else(|| anyhow::anyhow!("the memory plugin did not provide the store"))?;
 
+    let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
+    let (start_tx, start_rx) = oneshot::channel();
+    let rebroadcast_on_start = id.is_some();
+    let id = id.map(str::to_owned);
+
+    let root = kernel.root_ctx();
+
+    root.provide(Arc::new(LoopCommands(Arc::new(tokio::sync::Mutex::new(
+        Some(command_rx),
+    )))))
+    .await;
+    root.provide(Arc::new(LoopStart(Arc::new(tokio::sync::Mutex::new(
+        Some(start_rx),
+    )))))
+    .await;
+
+    let bootstrap_fn: LoopBootstrap<provider::Client> =
+        Box::new(move |agent| Box::pin(bootstrap_agent(agent, memory, id, bootstrap)));
+
+    let loop_fiber = root.register(AgentLoopPlugin::new(
+        provider,
+        LoopParams {
+            auto_compact_token_limit,
+            tool_summary_turn_interval,
+            rebroadcast_on_start,
+            archive_dir: None,
+        },
+        bootstrap_fn,
+    ));
+
+    if let Err(error) = loop_fiber.wait_ready().await {
+        kernel.dispose().await;
+        return Err(error);
+    }
+
+    // The loop plugin publishes its services in its own realm; read them
+    // through the registering fiber's lens.
+    let lens = loop_fiber.ctx();
+
+    let info = lens
+        .get::<SessionInfo>()
+        .ok_or_else(|| anyhow::anyhow!("the loop plugin did not publish the session info"))?;
+    let view_events = lens
+        .get::<h_core::loop_plugin::ViewEvents>()
+        .ok_or_else(|| anyhow::anyhow!("the loop plugin did not publish the view events"))?;
+    let done = lens
+        .get::<h_core::loop_plugin::LoopDone>()
+        .ok_or_else(|| anyhow::anyhow!("the loop plugin did not publish the done slot"))?;
+
+    let view_rx = view_events.0.subscribe();
+
+    let done_rx = done
+        .0
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("the loop completion slot is missing"))?;
+
+    // The view events are subscribed; the loop may now initialize and run.
+    start_tx.send(()).ok();
+
+    Ok(SessionHandles {
+        kernel,
+        context_window,
+        session_id: info.session_id.clone(),
+        prompts: info.prompts.clone(),
+        command_tx,
+        view_rx,
+        done_rx,
+    })
+}
+
+/// Assembles the ephemeral headless path: an `Agent` the host drives directly
+/// through `headless::run`, without the loop plugin.
+async fn build_headless(
+    profile: Option<&str>,
+    bootstrap: Bootstrap,
+    bridge: Bridge,
+) -> anyhow::Result<(Agent<provider::Client>, Kernel)> {
+    let SelectedProfile {
+        provider,
+        auto_compact_token_limit,
+        tool_summary_turn_interval,
+        mcp_config,
+        ..
+    } = select_profile(profile).await?;
+
+    let (kernel, memory_lens, sink) = build_tool_kernel(bridge, mcp_config).await?;
+
+    let memory = memory_lens
+        .get::<MemoryStore>()
+        .ok_or_else(|| anyhow::anyhow!("the memory plugin did not provide the store"))?;
+
+    let mut agent = Agent::new(provider);
+    agent
+        .with_auto_compact_token_limit(auto_compact_token_limit)
+        .with_tool_summary_turn_interval(tool_summary_turn_interval);
+    agent.adopt_tools(&sink);
+
+    let root = kernel.root_ctx();
+    agent.with_kernel_ctx(root.fork("agent").ctx());
+
+    bootstrap_agent(&mut agent, memory, None, bootstrap).await?;
+
+    Ok((agent, kernel))
+}
+
+/// The session bootstrap: resume, or seed the system prompt from memory and
+/// the workspace.
+async fn bootstrap_agent(
+    agent: &mut Agent<provider::Client>,
+    memory: Arc<MemoryStore>,
+    id: Option<String>,
+    bootstrap: Bootstrap,
+) -> anyhow::Result<()> {
     match (id, bootstrap) {
         // A resumed context already carries the system messages the original
         // session was built with, so injecting them again would duplicate them.
@@ -278,12 +433,7 @@ pub(crate) async fn build_agent(
         }
     }
 
-    let plugin_tools = agent.adopt_tools(&sink);
-    agent.with_kernel_ctx(root.fork("agent").ctx());
-
-    tracing::info!(event = "agent.plugins.ready", tool_count = plugin_tools);
-
-    Ok((agent, context_window, kernel))
+    Ok(())
 }
 
 /// A stable routing key for prompt caching, when the selected model supports
