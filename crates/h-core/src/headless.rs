@@ -1,7 +1,7 @@
 use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
 
-use crate::{agent::Agent, event::AgentEvent, input::UserInput, provider::Provider};
+use crate::{agent::Agent, event::AgentViewEvent, input::UserInput, provider::Provider};
 
 /// Runs one complete agent turn and returns only its final text response.
 ///
@@ -11,7 +11,7 @@ pub async fn run<P>(mut agent: Agent<P>, prompt: impl Into<UserInput>) -> anyhow
 where
     P: Provider,
 {
-    let mut events = agent.subscribe();
+    let mut events = agent.subscribe_view();
     agent.initialize()?;
 
     agent
@@ -21,18 +21,14 @@ where
     Ok(final_response(&mut events))
 }
 
-fn final_response(events: &mut UnboundedReceiver<AgentEvent>) -> String {
+fn final_response(events: &mut UnboundedReceiver<AgentViewEvent>) -> String {
     let (mut current, mut final_text) = (String::new(), String::new());
 
     loop {
         match events.try_recv() {
-            Ok(AgentEvent::TextDelta(delta)) => current.push_str(&delta),
-            Ok(AgentEvent::Completed) => final_text = std::mem::take(&mut current),
-            Ok(AgentEvent::Reasoning)
-            | Ok(AgentEvent::Search(_))
-            | Ok(AgentEvent::ToolCallStarted(_))
-            | Ok(AgentEvent::ToolCallCompleted(_))
-            | Ok(AgentEvent::Unsupported) => {}
+            Ok(AgentViewEvent::TextDelta(delta)) => current.push_str(&delta),
+            Ok(AgentViewEvent::Completed) => final_text = std::mem::take(&mut current),
+            Ok(_) => {}
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
         }
     }

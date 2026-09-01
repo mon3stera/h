@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     agent::Agent,
     bus::EventBus,
-    event::{AgentCommand, AgentEvent, AgentViewEvent},
+    event::{AgentCommand, AgentViewEvent},
     provider::Provider,
     tool::ToolSink,
 };
@@ -41,9 +41,6 @@ pub struct LoopStart(pub Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>)
 
 /// The loop's view-event bus, for frontends to subscribe to.
 pub struct ViewEvents(pub Arc<EventBus<AgentViewEvent>>);
-
-/// The loop's internal agent-event bus, for non-view instrumentation.
-pub struct AgentEventsBus(pub Arc<EventBus<AgentEvent>>);
 
 /// What the session is called, what prompts it remembers, and how large its
 /// context window is — what a frontend needs to render the session.
@@ -140,9 +137,6 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         let (done_tx, done_rx) = oneshot::channel();
 
         ctx.provide(Arc::new(ViewEvents(agent.view_events()))).await;
-        ctx.provide(Arc::new(AgentEventsBus(agent.agent_events())))
-            .await;
-
         ctx.provide(Arc::new(SessionInfo {
             session_id: agent.session_id(),
             prompts: agent.prompts(),
@@ -313,6 +307,20 @@ mod tests {
             .send(AgentCommand::Prompt(UserInput::from("hi")))
             .await
             .expect("the loop still reads commands");
+
+        // The turn ends when the view bus reports completion; only then is
+        // closing the command channel safe — a closed channel cancels an
+        // in-flight turn, which would race the response itself.
+        let mut saw_text = false;
+
+        while let Some(event) = events.recv().await {
+            saw_text |= matches!(event, AgentViewEvent::TextDelta(_));
+
+            if matches!(event, AgentViewEvent::Completed) {
+                break;
+            }
+        }
+
         drop(command_tx);
 
         let done_rx = done.0.lock().await.take().expect("done receiver");
@@ -320,12 +328,6 @@ mod tests {
             .await
             .expect("the loop reports its completion")
             .expect("the session archives cleanly");
-
-        let mut saw_text = false;
-
-        while let Ok(event) = events.try_recv() {
-            saw_text |= matches!(event, AgentViewEvent::TextDelta(_));
-        }
 
         assert!(saw_text, "the response reached the view bus");
 

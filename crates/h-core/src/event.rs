@@ -24,17 +24,6 @@ pub enum CompletedReason {
     NeedCall,
 }
 
-#[derive(Debug, Clone)]
-pub enum AgentEvent {
-    TextDelta(String),
-    Reasoning,
-    Search(Search),
-    ToolCallStarted(ToolCall),
-    ToolCallCompleted(ToolCallResult),
-    Completed,
-    Unsupported,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AgentViewEvent {
@@ -116,20 +105,6 @@ pub enum ProviderSignal {
         usage: Option<Usage>,
     },
     Unsupported,
-}
-
-impl From<ProviderSignal> for AgentEvent {
-    fn from(value: ProviderSignal) -> Self {
-        match value {
-            ProviderSignal::TextDelta(delta) => AgentEvent::TextDelta(delta),
-            ProviderSignal::Reasoning(_) => AgentEvent::Reasoning,
-            ProviderSignal::Search(search) => AgentEvent::Search(search),
-            ProviderSignal::ToolCallStarted(call) => AgentEvent::ToolCallStarted(call),
-            ProviderSignal::ToolCallCompleted(result) => AgentEvent::ToolCallCompleted(result),
-            ProviderSignal::Completed { .. } => AgentEvent::Completed,
-            ProviderSignal::Unsupported => AgentEvent::Unsupported,
-        }
-    }
 }
 
 #[cfg(test)]

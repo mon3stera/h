@@ -13,7 +13,7 @@ use crate::{
         Context, DEFAULT_TOOL_SUMMARY_TURN_INTERVAL, Message, SearchStatus, archive_dir,
         built_in_workspace_info,
     },
-    event::{AgentCommand, AgentEvent, AgentViewEvent, CompletedReason, ProviderSignal, Usage},
+    event::{AgentCommand, AgentViewEvent, CompletedReason, ProviderSignal, Usage},
     input::UserInput,
     interaction::Bridge,
     pipeline::{AgentPostStep, AgentPreRequest, AgentToolGate, StepReport},
@@ -238,7 +238,6 @@ struct AuthoritativeSnapshot {
 }
 
 pub struct Agent<P> {
-    event_bus: Arc<EventBus<AgentEvent>>,
     view_bus: Arc<EventBus<AgentViewEvent>>,
     context: Context,
     tool: Arc<ToolRegistry>,
@@ -266,7 +265,6 @@ where
         context.set_identity(provider.identity());
 
         Self {
-            event_bus: Arc::new(EventBus::new()),
             view_bus: Arc::new(EventBus::new()),
             context,
             tool: Arc::new(ToolRegistry::new()),
@@ -339,10 +337,6 @@ where
         self
     }
 
-    pub fn subscribe(&self) -> UnboundedReceiver<AgentEvent> {
-        self.event_bus.subscribe()
-    }
-
     pub fn subscribe_view(&self) -> UnboundedReceiver<AgentViewEvent> {
         self.view_bus.subscribe()
     }
@@ -352,11 +346,6 @@ where
     /// [`ViewEvents`](crate::loop_plugin::ViewEvents) service.
     pub fn view_events(&self) -> Arc<EventBus<AgentViewEvent>> {
         Arc::clone(&self.view_bus)
-    }
-
-    /// The internal agent-event bus.
-    pub fn agent_events(&self) -> Arc<EventBus<AgentEvent>> {
-        Arc::clone(&self.event_bus)
     }
 
     /// Adopts every tool contributed to `sink` into the registry. This is how
@@ -778,8 +767,6 @@ where
             summary: result.summary().cloned(),
         });
 
-        self.event_bus
-            .broadcast(AgentEvent::ToolCallCompleted(result.clone()));
         self.view_bus.broadcast(AgentViewEvent::Tool(
             self.tool.present_completed(call, &result),
         ));
@@ -1371,11 +1358,6 @@ where
                     let completed = matches!(&signal, ProviderSignal::Completed { .. });
                     had_output |= !matches!(&signal, ProviderSignal::Unsupported);
 
-                    let agent_event: AgentEvent = signal.clone().into();
-                    if !completed {
-                        self.event_bus.broadcast(agent_event.clone());
-                    }
-
                     if let Err(error) = self
                         .handle_signal(&signal, &mut batch, metrics, cancellation)
                         .await
@@ -1398,7 +1380,6 @@ where
                     }
 
                     if completed {
-                        self.event_bus.broadcast(agent_event);
                         self.settle_request(metrics);
                         return Ok(RequestAttempt::Completed);
                     }
