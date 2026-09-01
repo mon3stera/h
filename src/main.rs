@@ -8,13 +8,13 @@ use h_core::{
     loop_plugin::{
         AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
     },
+    plugin::PromptSink,
     provider::{
         anthropic::{AnthropicProvider, AnthropicProviderConfig},
         openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
     },
     tool::ToolSink,
 };
-use h_memory::Store as MemoryStore;
 use nodus::Kernel;
 use tokio::sync::{mpsc, oneshot};
 
@@ -213,20 +213,28 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
     Ok(selected)
 }
 
-/// One kernel with the tool plugins running: the sink, bridge, and MCP
-/// configuration provided, core/memory/MCP plugins ready. The second return
-/// value is the memory plugin's lens — it publishes the store in its own
-/// realm, and services flow downward through the realm tree, never upward, so
-/// the host reads them through the plugin fiber's context.
+/// What the tool kernel hands back to its host.
+struct ToolKernel {
+    kernel: Kernel,
+    sink: ToolSink,
+    prompts: PromptSink,
+}
+
+/// One kernel with the tool plugins running: the sinks, bridge, and MCP
+/// configuration provided, core/memory/MCP plugins ready. Tools land in the
+/// [`ToolSink`], plugin prompt fragments in the [`PromptSink`]; the session
+/// bootstrap composes the latter into the agent's system prompt.
 async fn build_tool_kernel(
     bridge: Bridge,
     mcp_config: h_mcp::Config,
-) -> anyhow::Result<(Kernel, nodus::Ctx, ToolSink)> {
+) -> anyhow::Result<ToolKernel> {
     let kernel = Kernel::new();
     let root = kernel.root_ctx();
     let sink = ToolSink::new();
+    let prompts = PromptSink::new();
 
     root.provide(Arc::new(sink.clone())).await;
+    root.provide(Arc::new(prompts.clone())).await;
     root.provide(Arc::new(bridge)).await;
     root.provide(Arc::new(mcp_config)).await;
 
@@ -246,11 +254,13 @@ async fn build_tool_kernel(
         }
     }
 
-    let memory_lens = memory_plugin.ctx();
-
     tracing::info!(event = "agent.plugins.ready");
 
-    Ok((kernel, memory_lens, sink))
+    Ok(ToolKernel {
+        kernel,
+        sink,
+        prompts,
+    })
 }
 
 /// What an assembled session hands its host. The loop itself runs inside the
@@ -283,11 +293,9 @@ pub(crate) async fn build_session(
         mcp_config,
     } = select_profile(profile).await?;
 
-    let (kernel, memory_lens, _sink) = build_tool_kernel(bridge, mcp_config).await?;
-
-    let memory = memory_lens
-        .get::<MemoryStore>()
-        .ok_or_else(|| anyhow::anyhow!("the memory plugin did not provide the store"))?;
+    let ToolKernel {
+        kernel, prompts, ..
+    } = build_tool_kernel(bridge, mcp_config).await?;
 
     let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
     let (start_tx, start_rx) = oneshot::channel();
@@ -306,7 +314,7 @@ pub(crate) async fn build_session(
     .await;
 
     let bootstrap_fn: LoopBootstrap<provider::Client> =
-        Box::new(move |agent| Box::pin(bootstrap_agent(agent, memory, id, bootstrap)));
+        Box::new(move |agent| Box::pin(bootstrap_agent(agent, prompts, id, bootstrap)));
 
     let loop_fiber = root.register(AgentLoopPlugin::new(
         provider,
@@ -376,11 +384,11 @@ async fn build_headless(
         ..
     } = select_profile(profile).await?;
 
-    let (kernel, memory_lens, sink) = build_tool_kernel(bridge, mcp_config).await?;
-
-    let memory = memory_lens
-        .get::<MemoryStore>()
-        .ok_or_else(|| anyhow::anyhow!("the memory plugin did not provide the store"))?;
+    let ToolKernel {
+        kernel,
+        sink,
+        prompts,
+    } = build_tool_kernel(bridge, mcp_config).await?;
 
     let mut agent = Agent::new(provider);
     agent
@@ -391,16 +399,16 @@ async fn build_headless(
     let root = kernel.root_ctx();
     agent.with_kernel_ctx(root.fork("agent").ctx());
 
-    bootstrap_agent(&mut agent, memory, None, bootstrap).await?;
+    bootstrap_agent(&mut agent, prompts, None, bootstrap).await?;
 
     Ok((agent, kernel))
 }
 
-/// The session bootstrap: resume, or seed the system prompt from memory and
-/// the workspace.
+/// The session bootstrap: resume, or seed the system prompt from the
+/// plugin-contributed fragments, global prompts, skills, and the workspace.
 async fn bootstrap_agent(
     agent: &mut Agent<provider::Client>,
-    memory: Arc<MemoryStore>,
+    prompts: PromptSink,
     id: Option<String>,
     bootstrap: Bootstrap,
 ) -> anyhow::Result<()> {
@@ -414,7 +422,6 @@ async fn bootstrap_agent(
             anyhow::bail!("an instruction bootstrap cannot resume an archived session")
         }
         (None, Bootstrap::Default) => {
-            let snapshot = memory.snapshot().await?;
             let executable = std::env::current_exe()?;
 
             agent
@@ -423,10 +430,16 @@ async fn bootstrap_agent(
                 .await?
                 .with_skills()
                 .await?;
-            agent
-                .with_system_prompt(snapshot.content)
-                .with_workspace_info()
-                .await?;
+
+            // Plugin-contributed fragments (memory content today), composed
+            // into one system message in contribution order.
+            let fragments = prompts.take();
+
+            if !fragments.is_empty() {
+                agent.with_system_prompt(fragments.join("\n\n"));
+            }
+
+            agent.with_workspace_info().await?;
         }
         (None, Bootstrap::Instruction(instruction)) => {
             agent.with_system_prompt(instruction);

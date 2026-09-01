@@ -1,11 +1,13 @@
 //! Memory as a nodus plugin.
 //!
-//! [`MemoryPlugin`] discovers the memory store, provides it as a service, and
-//! contributes the memory tools (read, search, write) to the [`ToolSink`].
+//! [`MemoryPlugin`] discovers the memory store, provides it as a service,
+//! contributes the memory tools (read, search, write) to the [`ToolSink`],
+//! and contributes the memory snapshot content as a system-prompt fragment
+//! to the [`PromptSink`].
 
 use std::sync::Arc;
 
-use h_core::tool::ToolSink;
+use h_core::{plugin::PromptSink, tool::ToolSink};
 use nodus::{Ctx, Plugin, ServiceKey};
 
 use crate::{
@@ -13,7 +15,7 @@ use crate::{
     tool::{ReadPresenter, ReadTool, SearchPresenter, SearchTool, WritePresenter, WriteTool},
 };
 
-/// The memory store and its tools, contributed through the tool sink.
+/// The memory store, its tools, and its system-prompt contribution.
 pub struct MemoryPlugin;
 
 #[nodus::async_trait]
@@ -23,17 +25,21 @@ impl Plugin for MemoryPlugin {
     }
 
     fn inject(&self) -> Vec<ServiceKey> {
-        vec![ServiceKey::of::<ToolSink>()]
+        vec![ServiceKey::of::<ToolSink>(), ServiceKey::of::<PromptSink>()]
     }
 
     async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
-        let Some(sink) = ctx.get::<ToolSink>() else {
-            anyhow::bail!("the tool sink service is missing");
+        let (Some(sink), Some(prompts)) = (ctx.get::<ToolSink>(), ctx.get::<PromptSink>()) else {
+            anyhow::bail!("memory needs the tool sink and prompt sink services");
         };
 
         let store = Store::discover().await?;
 
         ctx.provide(Arc::new(store.clone())).await;
+
+        let snapshot = store.snapshot().await?;
+
+        prompts.push(snapshot.content);
 
         sink.push_with_presenter(ReadTool::new(store.clone()), ReadPresenter);
         sink.push_with_presenter(SearchTool::new(store.clone()), SearchPresenter);

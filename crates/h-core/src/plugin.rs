@@ -12,6 +12,40 @@ use crate::tool::{
     WriteFilePresenter, WriteFileTool,
 };
 use nodus::{Ctx, Plugin, ServiceKey};
+use std::sync::{Arc, Mutex};
+
+/// An ordered collection of system-prompt fragments contributed by plugins.
+/// The session bootstrap composes them into one system message, in
+/// contribution order. Cloneable, so every plugin holds its own handle.
+#[derive(Clone, Default)]
+pub struct PromptSink {
+    fragments: Arc<Mutex<Vec<String>>>,
+}
+
+impl PromptSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, fragment: impl Into<String>) {
+        self.fragments
+            .lock()
+            .expect("prompt sink lock poisoned")
+            .push(fragment.into());
+    }
+
+    /// Drains the collected fragments. Later pushes start a fresh batch.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.fragments.lock().expect("prompt sink lock poisoned"))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fragments
+            .lock()
+            .expect("prompt sink lock poisoned")
+            .is_empty()
+    }
+}
 
 /// The built-in workspace tools, contributed through the tool sink.
 pub struct CoreToolsPlugin;
@@ -51,4 +85,26 @@ pub fn push_core_tools(sink: &ToolSink, bridge: Bridge) -> anyhow::Result<()> {
     sink.push_with_presenter(BashTool::new(), BashPresenter);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_sink_preserves_contribution_order() {
+        let prompts = PromptSink::new();
+
+        prompts.push("first");
+        prompts.push("second".to_owned());
+
+        let batch = prompts.take();
+
+        assert_eq!(batch, ["first".to_owned(), "second".to_owned()]);
+        assert!(prompts.is_empty(), "take drains the sink");
+
+        prompts.push("fresh batch");
+
+        assert_eq!(prompts.take(), ["fresh batch".to_owned()]);
+    }
 }
