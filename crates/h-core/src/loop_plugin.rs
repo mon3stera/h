@@ -1,4 +1,4 @@
-//! The agent loop as a nodus plugin.
+//! The agent loop as a chorda plugin.
 //!
 //! [`AgentLoopPlugin`] owns the [`Agent`]: its apply builds the agent from the
 //! contributed tool sink, runs the host-supplied bootstrap, then — once the
@@ -27,7 +27,7 @@ use crate::{
     provider::Provider,
     tool::ToolSink,
 };
-use nodus::{Ctx, Plugin, ServiceKey};
+use chorda::{Ctx, Plugin, ServiceKey};
 
 /// The command channel the host drives the loop with. The host owns the
 /// sender; the plugin takes the receiver out when the loop starts.
@@ -89,7 +89,7 @@ impl<P: Provider> AgentLoopPlugin<P> {
     }
 }
 
-#[nodus::async_trait]
+#[chorda::async_trait]
 impl<P: Provider> Plugin for AgentLoopPlugin<P> {
     fn name(&self) -> &str {
         "agent-loop"
@@ -212,7 +212,7 @@ mod tests {
         input::UserInput,
         tool::ToolDefinition,
     };
-    use nodus::Kernel;
+    use chorda::Kernel;
 
     /// Streams one short final response.
     struct TextProvider {

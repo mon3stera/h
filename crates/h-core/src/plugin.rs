@@ -1,4 +1,4 @@
-//! Built-in h tools as a nodus plugin.
+//! Built-in h tools as a chorda plugin.
 //!
 //! [`CoreToolsPlugin`] registers the workspace tools the agent ships with —
 //! ask, read, write, edit, fetch, grep, bash — into the [`ToolSink`] service.
@@ -11,7 +11,7 @@ use crate::tool::{
     FetchTool, FileBufferStore, GrepPresenter, GrepTool, ReadFilePresenter, ReadFileTool, ToolSink,
     WriteFilePresenter, WriteFileTool,
 };
-use nodus::{Ctx, Plugin, ServiceKey};
+use chorda::{Ctx, Plugin, ServiceKey};
 use std::sync::{Arc, Mutex};
 
 /// An ordered collection of system-prompt fragments contributed by plugins.
@@ -50,7 +50,7 @@ impl PromptSink {
 /// The built-in workspace tools, contributed through the tool sink.
 pub struct CoreToolsPlugin;
 
-#[nodus::async_trait]
+#[chorda::async_trait]
 impl Plugin for CoreToolsPlugin {
     fn name(&self) -> &str {
         "h-tools"

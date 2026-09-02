@@ -21,8 +21,8 @@ use crate::{
     skill::Registry as SkillRegistry,
     tool::{DynTool, Presenter, ToolCall, ToolCallResult, ToolRegistry},
 };
+use chorda::Ctx;
 use futures::StreamExt;
-use nodus::Ctx;
 use serde_json::Value;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
@@ -4198,7 +4198,7 @@ mod tests {
             calls: calls.clone(),
         });
 
-        let kernel = nodus::Kernel::new();
+        let kernel = chorda::Kernel::new();
         let ctx = kernel.root_ctx();
 
         ctx.middleware::<AgentToolGate, _, _>(|call, _next| async move {
@@ -4232,7 +4232,7 @@ mod tests {
             calls: calls.clone(),
         });
 
-        let kernel = nodus::Kernel::new();
+        let kernel = chorda::Kernel::new();
         let ctx = kernel.root_ctx();
 
         ctx.middleware::<AgentToolGate, _, _>(|call, next| async move {
@@ -4270,7 +4270,7 @@ mod tests {
             input: input.clone(),
         });
 
-        let kernel = nodus::Kernel::new();
+        let kernel = chorda::Kernel::new();
         let ctx = kernel.root_ctx();
 
         ctx.middleware::<AgentPreRequest, _, _>(|mut messages, next| async move {
@@ -4311,7 +4311,7 @@ mod tests {
         let reports = Arc::new(Mutex::new(Vec::new()));
         let mut agent = Agent::new(ToolProvider { calls: Vec::new() });
 
-        let kernel = nodus::Kernel::new();
+        let kernel = chorda::Kernel::new();
         let ctx = kernel.root_ctx();
 
         let observed = reports.clone();

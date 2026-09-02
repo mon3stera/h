@@ -542,6 +542,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "chorda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "inventory",
+ "schemars",
+ "serde",
+ "serde_json",
+ "slotmap",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2605,6 +2621,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chorda",
  "chrono",
  "clap",
  "futures",
@@ -2612,7 +2629,6 @@ dependencies = [
  "h-mcp",
  "h-memory",
  "h-tui",
- "nodus",
  "serde",
  "serde_json",
  "shellexpand",
@@ -2633,6 +2649,7 @@ dependencies = [
  "async-openai",
  "async-trait",
  "base64 0.22.1",
+ "chorda",
  "chrono",
  "dashmap",
  "expectrl",
@@ -2641,7 +2658,6 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
- "nodus",
  "parking_lot",
  "portable-pty",
  "readabilityrs",
@@ -2667,8 +2683,8 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chorda",
  "h-core",
- "nodus",
  "rmcp",
  "schemars",
  "serde",
@@ -2684,10 +2700,10 @@ dependencies = [
  "anyhow",
  "async-trait",
  "blake3",
+ "chorda",
  "chrono",
  "gix",
  "h-core",
- "nodus",
  "schemars",
  "serde",
  "serde_json",
@@ -2705,11 +2721,11 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "chorda",
  "crossterm",
  "futures",
  "h-core",
  "image",
- "nodus",
  "pulldown-cmark",
  "ratatui",
  "ratatui-image",
@@ -3679,21 +3695,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
-]
-
-[[package]]
-name = "nodus"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "inventory",
- "schemars",
- "serde",
- "slotmap",
- "tokio",
- "tracing",
 ]
 
 [[package]]

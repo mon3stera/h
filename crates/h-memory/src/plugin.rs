@@ -1,4 +1,4 @@
-//! Memory as a nodus plugin.
+//! Memory as a chorda plugin.
 //!
 //! [`MemoryPlugin`] discovers the memory store, provides it as a service,
 //! contributes the memory tools (read, search, write) to the [`ToolSink`],
@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
+use chorda::{Ctx, Plugin, ServiceKey};
 use h_core::{plugin::PromptSink, tool::ToolSink};
-use nodus::{Ctx, Plugin, ServiceKey};
 
 use crate::{
     Store,
@@ -18,7 +18,7 @@ use crate::{
 /// The memory store, its tools, and its system-prompt contribution.
 pub struct MemoryPlugin;
 
-#[nodus::async_trait]
+#[chorda::async_trait]
 impl Plugin for MemoryPlugin {
     fn name(&self) -> &str {
         "memory"
@@ -52,7 +52,7 @@ impl Plugin for MemoryPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nodus::Kernel;
+    use chorda::Kernel;
 
     #[tokio::test]
     async fn memory_plugin_reports_a_missing_tool_sink() {
@@ -64,7 +64,7 @@ mod tests {
 
         assert_eq!(
             fiber.state(),
-            nodus::State::Pending,
+            chorda::State::Pending,
             "without the sink the plugin stays pending"
         );
 

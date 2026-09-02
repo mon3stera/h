@@ -1,5 +1,6 @@
 use std::{io::Write, sync::Arc};
 
+use chorda::Kernel;
 use clap::Parser;
 use h_core::{
     agent::Agent,
@@ -15,7 +16,6 @@ use h_core::{
     },
     tool::ToolSink,
 };
-use nodus::Kernel;
 use tokio::sync::{mpsc, oneshot};
 
 mod bootstrap;

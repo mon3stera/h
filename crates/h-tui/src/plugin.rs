@@ -1,4 +1,4 @@
-//! The TUI as a nodus plugin.
+//! The TUI as a chorda plugin.
 //!
 //! [`TuiPlugin`] is the frontend as a kernel fiber: it waits for the loop
 //! plugin to publish the view events and session info (so its subscription is
@@ -9,12 +9,12 @@
 
 use std::sync::Arc;
 
+use chorda::{Ctx, Plugin, ServiceKey};
 use h_core::{
     event::AgentCommand,
     interaction::Request,
     loop_plugin::{SessionInfo, ViewEvents},
 };
-use nodus::{Ctx, Plugin, ServiceKey};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 /// The TUI app's exit status. The host takes the receiver out of the slot and
@@ -38,7 +38,7 @@ impl TuiPlugin {
     }
 }
 
-#[nodus::async_trait]
+#[chorda::async_trait]
 impl Plugin for TuiPlugin {
     fn name(&self) -> &str {
         "h-tui"
@@ -103,7 +103,7 @@ impl Plugin for TuiPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nodus::Kernel;
+    use chorda::Kernel;
 
     #[tokio::test]
     async fn stays_pending_without_the_loop_services() {
@@ -114,7 +114,7 @@ mod tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        assert_eq!(tui.state(), nodus::State::Pending);
+        assert_eq!(tui.state(), chorda::State::Pending);
 
         kernel.dispose().await;
 

@@ -1,8 +1,8 @@
 //! Typed extension points around the agent loop.
 //!
 //! The loop owns the core behaviors — opening a provider stream, executing a
-//! tool call — and offers each as the innermost fallback of a nodus waterfall
-//! ([`nodus::Pipeline`] marker types). Plugins register middlewares against
+//! tool call — and offers each as the innermost fallback of a chorda waterfall
+//! ([`chorda::Pipeline`] marker types). Plugins register middlewares against
 //! these markers to rewrite payloads flowing down the chain, veto or annotate
 //! results flowing back out, or observe steps.
 //!
@@ -14,7 +14,7 @@ use crate::context::Message;
 use crate::event::Usage;
 use crate::provider::ProviderEventStream;
 use crate::tool::{ToolCall, ToolCallResult};
-use nodus::Pipeline;
+use chorda::Pipeline;
 
 /// Wrapped around every provider stream open. `Input` is the request the
 /// context produced; middlewares may rewrite it (inject, trim, redact) before

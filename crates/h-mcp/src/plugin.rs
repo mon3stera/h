@@ -1,4 +1,4 @@
-//! Nodus plugin wiring: MCP servers as a plugin with a fiber-managed
+//! Chorda plugin wiring: MCP servers as a plugin with a fiber-managed
 //! lifecycle.
 //!
 //! [`McpPlugin`] injects the MCP [`Config`] and a [`ToolSink`], starts every
@@ -8,14 +8,14 @@
 //! order without the host holding any handles.
 
 use anyhow::Context as _;
+use chorda::{Ctx, Plugin, ServiceKey};
 use h_core::tool::ToolSink;
-use nodus::{Ctx, Plugin, ServiceKey};
 
 use crate::{Config, runtime::Connection};
 
 pub struct McpPlugin;
 
-#[nodus::async_trait]
+#[chorda::async_trait]
 impl Plugin for McpPlugin {
     fn name(&self) -> &str {
         "mcp"
@@ -70,8 +70,8 @@ impl Plugin for McpPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chorda::Kernel;
     use h_core::tool::ToolSink;
-    use nodus::Kernel;
 
     async fn kernel_with(config: Config) -> (Kernel, ToolSink) {
         let kernel = Kernel::new();
@@ -143,7 +143,7 @@ mod tests {
         let fiber = root.register(McpPlugin);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        assert_eq!(fiber.state(), nodus::State::Pending, "injections missing");
+        assert_eq!(fiber.state(), chorda::State::Pending, "injections missing");
 
         kernel.dispose().await;
     }
