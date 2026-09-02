@@ -8,7 +8,7 @@
 //! order without the host holding any handles.
 
 use anyhow::Context as _;
-use chorda::{Ctx, Plugin, ServiceKey};
+use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 use h_core::tool::ToolSink;
 
 use crate::{Config, runtime::Connection};
@@ -21,8 +21,11 @@ impl Plugin for McpPlugin {
         "mcp"
     }
 
-    fn inject(&self) -> Vec<ServiceKey> {
-        vec![ServiceKey::of::<Config>(), ServiceKey::of::<ToolSink>()]
+    fn inject(&self) -> Vec<Dependency> {
+        vec![
+            ServiceKey::of::<Config>().into(),
+            ServiceKey::of::<ToolSink>().into(),
+        ]
     }
 
     async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {

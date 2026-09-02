@@ -27,7 +27,7 @@ use crate::{
     provider::Provider,
     tool::ToolSink,
 };
-use chorda::{Ctx, Plugin, ServiceKey};
+use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 
 /// The command channel the host drives the loop with. The host owns the
 /// sender; the plugin takes the receiver out when the loop starts.
@@ -95,11 +95,11 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         "agent-loop"
     }
 
-    fn inject(&self) -> Vec<ServiceKey> {
+    fn inject(&self) -> Vec<Dependency> {
         vec![
-            ServiceKey::of::<ToolSink>(),
-            ServiceKey::of::<LoopCommands>(),
-            ServiceKey::of::<LoopStart>(),
+            ServiceKey::of::<ToolSink>().into(),
+            ServiceKey::of::<LoopCommands>().into(),
+            ServiceKey::of::<LoopStart>().into(),
         ]
     }
 

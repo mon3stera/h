@@ -11,7 +11,7 @@ use crate::tool::{
     FetchTool, FileBufferStore, GrepPresenter, GrepTool, ReadFilePresenter, ReadFileTool, ToolSink,
     WriteFilePresenter, WriteFileTool,
 };
-use chorda::{Ctx, Plugin, ServiceKey};
+use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 use std::sync::{Arc, Mutex};
 
 /// An ordered collection of system-prompt fragments contributed by plugins.
@@ -56,8 +56,11 @@ impl Plugin for CoreToolsPlugin {
         "h-tools"
     }
 
-    fn inject(&self) -> Vec<ServiceKey> {
-        vec![ServiceKey::of::<ToolSink>(), ServiceKey::of::<Bridge>()]
+    fn inject(&self) -> Vec<Dependency> {
+        vec![
+            ServiceKey::of::<ToolSink>().into(),
+            ServiceKey::of::<Bridge>().into(),
+        ]
     }
 
     async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {

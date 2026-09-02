@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use chorda::{Ctx, Plugin, ServiceKey};
+use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 use h_core::{
     event::AgentCommand,
     interaction::Request,
@@ -44,10 +44,10 @@ impl Plugin for TuiPlugin {
         "h-tui"
     }
 
-    fn inject(&self) -> Vec<ServiceKey> {
+    fn inject(&self) -> Vec<Dependency> {
         vec![
-            ServiceKey::of::<ViewEvents>(),
-            ServiceKey::of::<SessionInfo>(),
+            ServiceKey::of::<ViewEvents>().into(),
+            ServiceKey::of::<SessionInfo>().into(),
         ]
     }
 

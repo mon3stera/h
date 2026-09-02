@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use chorda::{Ctx, Plugin, ServiceKey};
+use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 use h_core::{plugin::PromptSink, tool::ToolSink};
 
 use crate::{
@@ -24,8 +24,11 @@ impl Plugin for MemoryPlugin {
         "memory"
     }
 
-    fn inject(&self) -> Vec<ServiceKey> {
-        vec![ServiceKey::of::<ToolSink>(), ServiceKey::of::<PromptSink>()]
+    fn inject(&self) -> Vec<Dependency> {
+        vec![
+            ServiceKey::of::<ToolSink>().into(),
+            ServiceKey::of::<PromptSink>().into(),
+        ]
     }
 
     async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
