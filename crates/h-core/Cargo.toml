@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 chorda = { path = "../../../nodus" }
+inventory = "0.3.21"
 anyhow = "1.0.104"
 anthropic-rust-sdk = { version = "0.112.3", path = "../../vendor/anthropic-rust-sdk" }
 async-openai = { version = "0.41.1", features = ["_api", "model", "responses", "image", "byot"] }

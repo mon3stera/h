@@ -14,35 +14,28 @@ use crate::context::Message;
 use crate::event::Usage;
 use crate::provider::ProviderEventStream;
 use crate::tool::{ToolCall, ToolCallResult};
-use chorda::Pipeline;
 
-/// Wrapped around every provider stream open. `Input` is the request the
-/// context produced; middlewares may rewrite it (inject, trim, redact) before
-/// calling `next`, observe the final list, or veto the request by resolving
-/// without calling `next`. The built-in behavior opens the stream; `Ok(None)`
-/// means the cancellation token fired first.
-pub struct AgentPreRequest;
+chorda::pipelines! {
+    /// Wrapped around every provider stream open. `Input` is the request the
+    /// context produced; middlewares may rewrite it (inject, trim, redact) before
+    /// calling `next`, observe the final list, or veto the request by resolving
+    /// without calling `next`. The built-in behavior opens the stream; `Ok(None)`
+    /// means the cancellation token fired first.
+    pub AgentPreRequest: Vec<Message> => anyhow::Result<Option<ProviderEventStream>>
+        = "h/agent/pre-request";
 
-impl Pipeline for AgentPreRequest {
-    type Input = Vec<Message>;
+    /// Wrapped around every tool call. `Input` is the call the model requested;
+    /// middlewares may deny it (resolve with a failure result without calling
+    /// `next`), rewrite its arguments, or observe and annotate the result. The
+    /// built-in behavior executes the tool against its registry entry.
+    pub AgentToolGate: ToolCall => ToolCallResult
+        = "h/agent/tool-gate";
 
-    type Output = anyhow::Result<Option<ProviderEventStream>>;
-
-    const NAME: &'static str = "h/agent/pre-request";
-}
-
-/// Wrapped around every tool call. `Input` is the call the model requested;
-/// middlewares may deny it (resolve with a failure result without calling
-/// `next`), rewrite its arguments, or observe and annotate the result. The
-/// built-in behavior executes the tool against its registry entry.
-pub struct AgentToolGate;
-
-impl Pipeline for AgentToolGate {
-    type Input = ToolCall;
-
-    type Output = ToolCallResult;
-
-    const NAME: &'static str = "h/agent/tool-gate";
+    /// Emitted after each provider request completes within a turn. A pure
+    /// observation point: the built-in behavior is a no-op, so middlewares call
+    /// `next` and inspect the report on the way down.
+    pub AgentPostStep: StepReport => ()
+        = "h/agent/post-step";
 }
 
 /// A snapshot of one settled provider request, handed to [`AgentPostStep`].
@@ -56,17 +49,4 @@ pub struct StepReport {
     pub usage: Option<Usage>,
     /// Wall-clock duration of the whole turn so far, including retries.
     pub duration_ms: u64,
-}
-
-/// Emitted after each provider request completes within a turn. A pure
-/// observation point: the built-in behavior is a no-op, so middlewares call
-/// `next` and inspect the report on the way down.
-pub struct AgentPostStep;
-
-impl Pipeline for AgentPostStep {
-    type Input = StepReport;
-
-    type Output = ();
-
-    const NAME: &'static str = "h/agent/post-step";
 }
