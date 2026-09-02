@@ -9,7 +9,7 @@ arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures = "0.3.33"
 h-core = { path = "../h-core" }
-chorda = { path = "../../../nodus" }
+chorda.workspace = true
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 pulldown-cmark = "0.13.4"
 ratatui = "0.30.2"

@@ -543,7 +543,9 @@ dependencies = [
 
 [[package]]
 name = "chorda"
-version = "0.1.0"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b84f6cd3b2493b8b805dc26344f390401b887e8f3c55cbf3207c1cc829bcc719"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -560,7 +562,9 @@ dependencies = [
 
 [[package]]
 name = "chorda-macros"
-version = "0.1.0"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83bc8d37d7118736ddeb08d7c882845e4af49f99b93fbfedcdba97a392b53eda"
 dependencies = [
  "proc-macro2",
  "quote",
