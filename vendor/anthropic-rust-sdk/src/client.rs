@@ -207,8 +207,30 @@ impl Anthropic {
     where
         B: Serialize + ?Sized,
     {
-        self.request_raw(Method::POST, path, Some(body), true, extra_headers)
-            .await
+        let response = self
+            .request_raw(Method::POST, path, Some(body), true, extra_headers)
+            .await?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let headers = response.headers().clone();
+            let bytes = response.bytes().await.map_err(|e| {
+                Error::Connection(ConnectionError {
+                    message: e.to_string(),
+                    source: Some(Box::new(e)),
+                })
+            })?;
+            let body_json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            let fallback = (!bytes.is_empty() && body_json.is_null())
+                .then(|| String::from_utf8_lossy(&bytes).into_owned());
+            return Err(ApiError::generate(
+                Some(status),
+                body_json,
+                fallback,
+                header_map_from_reqwest(&headers),
+            ));
+        }
+
+        Ok(response)
     }
 
     pub(crate) async fn post_empty<T>(&self, path: &str) -> Result<T, Error>
