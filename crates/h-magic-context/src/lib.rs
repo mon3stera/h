@@ -3,9 +3,11 @@
 //! reranking), paragraph numbering (`§N§`), async Compartment compaction, and
 //! background Dreamer verification.
 
+pub mod compactor;
 pub mod config;
 pub mod db;
 pub mod embedding;
+pub mod organizer;
 pub mod plugin;
 pub mod recall;
 pub mod scope;

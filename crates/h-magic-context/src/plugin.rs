@@ -6,14 +6,16 @@ use std::{env, sync::Arc};
 use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 use h_core::{
     pipeline::{
-        AgentSessionBound, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted,
+        AgentCompact, AgentSessionBound, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted,
         ContextProjectorService,
     },
     plugin::PromptSink,
+    provider::LlmService,
     tool::ToolSink,
 };
 
 use crate::{
+    compactor::AsyncCompactor,
     config::MagicContextConfig,
     db::Db,
     recall::RecallEngine,
@@ -73,6 +75,7 @@ impl Plugin for MagicContextPlugin {
         vec![
             ServiceKey::of::<ToolSink>().into(),
             ServiceKey::of::<PromptSink>().into(),
+            Dependency::soft(ServiceKey::of::<LlmService>()),
         ]
     }
 
@@ -122,14 +125,35 @@ impl Plugin for MagicContextPlugin {
         tools.push_with_presenter(CtxReduceTool::new(Arc::clone(&runtime)), CtxReducePresenter);
         tools.push_with_presenter(CtxExpandTool::new(Arc::clone(&runtime)), CtxExpandPresenter);
 
+        // Wire async 65% -> 80% Compartment compaction whenever LlmService is
+        // available in the kernel.
+        let compactor = ctx.get::<LlmService>().map(|llm| {
+            let compactor = Arc::new(AsyncCompactor::new(
+                Arc::clone(&runtime),
+                (*llm).clone(),
+                ctx.clone(),
+            ));
+            let middleware_compactor = Arc::clone(&compactor);
+            ctx.middleware::<AgentCompact, _, _>(move |input, _next| {
+                let compactor = Arc::clone(&middleware_compactor);
+                async move { compactor.handle_compact(input).await }
+            });
+            compactor
+        });
+
         // Subscribe to agent lifecycle events so session binding and SQLite
         // activity tracking stay in sync automatically.
         {
             let runtime = Arc::clone(&runtime);
+            let compactor = compactor.clone();
             ctx.on::<AgentSessionBound, _, _>(move |event| {
                 let runtime = Arc::clone(&runtime);
+                let compactor = compactor.clone();
                 let session_id = event.0.session_id.clone();
                 async move {
+                    if let Some(c) = compactor {
+                        c.reset_for_session(&session_id).await;
+                    }
                     if let Err(error) = runtime.bind_session(&session_id) {
                         tracing::warn!(
                             event = "magic_context.session_bind.failed",

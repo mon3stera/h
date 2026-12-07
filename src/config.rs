@@ -72,6 +72,10 @@ pub struct Config {
     profiles: BTreeMap<String, ProfileConfig>,
     #[serde(default)]
     mcp: h_mcp::Config,
+    #[serde(default)]
+    context: h_magic_context::ContextBudgetConfig,
+    #[serde(default)]
+    memory: h_magic_context::MemoryConfig,
     /// The `--profile` override, applied after parsing.
     #[serde(skip)]
     selected: Option<String>,
@@ -195,6 +199,13 @@ impl Config {
 
     pub fn mcp(&self) -> &h_mcp::Config {
         &self.mcp
+    }
+
+    pub fn magic_context(&self) -> h_magic_context::MagicContextConfig {
+        h_magic_context::MagicContextConfig {
+            context: self.context.clone(),
+            memory: self.memory.clone(),
+        }
     }
 }
 

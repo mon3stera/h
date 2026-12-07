@@ -664,3 +664,274 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
         .iter()
         .any(|m| matches!(m, Message::User(u) if u.text() == "[§2-4§ reduced — use ctx_expand to restore]")));
 }
+
+const SAMPLE_ORGANIZER_XML: &str = r#"<output>
+  <compartments>
+    <compartment title="SQLite context refactor" episode_type="refactor">
+      <objective>Move memory and context management to SQLite</objective>
+      <continuity>(new work unit)</continuity>
+      <work_completed>
+        <item>Added paragraphs and compartments tables</item>
+      </work_completed>
+      <decisions>
+        <decision>Use WAL mode with FTS5</decision>
+      </decisions>
+      <current_state>
+        <item>M4 compactor active</item>
+      </current_state>
+      <verification>
+        <check status="passed">cargo test -p h-magic-context</check>
+      </verification>
+      <open_items>
+        <none/>
+      </open_items>
+      <user_constraints>
+        <constraint>Implement as a chorda plugin</constraint>
+      </user_constraints>
+      <anchors>
+        <file>crates/h-magic-context/src/organizer.rs</file>
+      </anchors>
+    </compartment>
+  </compartments>
+  <facts>
+    <fact importance="9">h-magic-context uses ~/.h/h.db in WAL mode</fact>
+  </facts>
+  <memory_maintenance>
+    <stale id="1">Old Markdown topics path was replaced by SQLite</stale>
+  </memory_maintenance>
+</output>"#;
+
+struct ScriptedLlm {
+    responses: parking_lot::Mutex<std::collections::VecDeque<String>>,
+    seen_inputs: parking_lot::Mutex<Vec<Vec<h_core::context::Message>>>,
+}
+
+#[async_trait::async_trait]
+impl h_core::provider::LlmRuntime for ScriptedLlm {
+    async fn complete(
+        &self,
+        _model: Option<&str>,
+        input: &[h_core::context::Message],
+    ) -> anyhow::Result<Option<h_core::provider::Completion>> {
+        self.seen_inputs.lock().push(input.to_vec());
+        let text = self
+            .responses
+            .lock()
+            .pop_front()
+            .unwrap_or_else(|| SAMPLE_ORGANIZER_XML.to_owned());
+        Ok(Some(h_core::provider::Completion {
+            text,
+            total_tokens: Some(321),
+        }))
+    }
+
+    async fn run_subagent(
+        &self,
+        _model_override: Option<&str>,
+        _system_prompt: String,
+        _tools: h_core::tool::ToolSink,
+        _prompt: String,
+        _max_requests: usize,
+    ) -> anyhow::Result<String> {
+        Ok("done".to_owned())
+    }
+}
+
+#[test]
+fn organizer_xml_parser_validates_contract_and_extracts_all_sections() {
+    use crate::organizer::parse_organizer_output;
+
+    let parsed = parse_organizer_output(SAMPLE_ORGANIZER_XML).unwrap();
+    assert_eq!(parsed.title, "SQLite context refactor");
+    assert_eq!(parsed.episode_type, "refactor");
+    assert!(parsed.compartment_tokens > 0);
+    assert_eq!(parsed.facts.len(), 1);
+    assert_eq!(parsed.facts[0].1, 9.0);
+    assert_eq!(parsed.stale_signals.len(), 1);
+    assert_eq!(parsed.stale_signals[0].0, 1);
+
+    // Rejects invalid episode_type.
+    let bad_episode = SAMPLE_ORGANIZER_XML.replace("refactor", "random_type");
+    assert!(parse_organizer_output(&bad_episode).is_err());
+
+    // Rejects missing section.
+    let missing_anchors = SAMPLE_ORGANIZER_XML.replace(
+        "<anchors>\n        <file>crates/h-magic-context/src/organizer.rs</file>\n      </anchors>",
+        "",
+    );
+    assert!(parse_organizer_output(&missing_anchors).is_err());
+}
+
+#[tokio::test]
+async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archives_overflow() {
+    use std::collections::VecDeque;
+
+    use chorda::Kernel;
+    use h_core::{
+        context::Message,
+        pipeline::{CompactInput, CompactOutcome, CompactTrigger, ContextProjector},
+        provider::LlmService,
+    };
+
+    use crate::{
+        compactor::AsyncCompactor,
+        config::{ContextBudgetConfig, MagicContextConfig},
+        session_state::SessionRuntime,
+    };
+
+    let db = Db::open_in_memory().unwrap();
+    let recall = RecallEngine::new(db.clone(), MemoryConfig::default()).unwrap();
+
+    // Seed one active memory so `<project_memory>` appears in organizer input.
+    let old_mem = recall
+        .write_memory(NewMemory {
+            category: MemoryCategory::Architecture,
+            scope_path: "/repo/a".to_owned(),
+            summary: "SQLite storage architecture".to_owned(),
+            content: "Details".to_owned(),
+            importance: 8.0,
+        })
+        .await
+        .unwrap();
+
+    // Set a tight compartment budget so a 2nd compartment triggers archiving the 1st.
+    let cfg = MagicContextConfig {
+        context: ContextBudgetConfig {
+            compartment_budget_tokens: 180,
+            ..ContextBudgetConfig::default()
+        },
+        ..MagicContextConfig::default()
+    };
+
+    let runtime =
+        Arc::new(SessionRuntime::new(db.clone(), recall.clone(), cfg, "/repo/a").unwrap());
+
+    // First response is malformed XML to verify the 1x automatic retry!
+    let llm = Arc::new(ScriptedLlm {
+        responses: parking_lot::Mutex::new(VecDeque::from([
+            "<output><broken>".to_owned(),
+            SAMPLE_ORGANIZER_XML.replace("id=\"1\"", &format!("id=\"{}\"", old_mem.id)),
+            SAMPLE_ORGANIZER_XML.to_owned(),
+        ])),
+        seen_inputs: parking_lot::Mutex::new(Vec::new()),
+    });
+
+    let kernel = Kernel::new();
+    let compactor = AsyncCompactor::new(
+        Arc::clone(&runtime),
+        LlmService(llm.clone()),
+        kernel.root_ctx(),
+    );
+
+    let mut canonical = vec![
+        Message::System("sys".to_owned()),
+        Message::User("secret noisy log about SQLite".into()), // §1§ - will be reduced!
+        Message::User("real architecture work on SQLite".into()), // §2§
+        Message::Assistant("implemented tables".into()),       // §3§
+    ];
+    runtime.sync_canonical("sess-c", &canonical);
+    runtime.reduce_paragraphs(&[1]).unwrap();
+
+    // Below 65% (500 / 1000) -> Empty, organizer not called.
+    let below = compactor
+        .handle_compact(CompactInput {
+            session_id: "sess-c".to_owned(),
+            trigger: CompactTrigger::Auto,
+            context_tokens: 500,
+            context_window: 1000,
+            canonical: canonical.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(below, CompactOutcome::Empty);
+
+    // At 65% (660 / 1000) -> Scheduled asynchronously (non-blocking).
+    let scheduled = compactor
+        .handle_compact(CompactInput {
+            session_id: "sess-c".to_owned(),
+            trigger: CompactTrigger::Auto,
+            context_tokens: 660,
+            context_window: 1000,
+            canonical: canonical.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(scheduled, CompactOutcome::Scheduled);
+
+    // Append tail messages between 65% and 80% (§4§, §5§).
+    canonical.push(Message::User("tail question after 65%".into()));
+    canonical.push(Message::Assistant("tail reply".into()));
+
+    // At 80% (810 / 1000) -> swaps in Compartment + keeps §4§-§5§ tail!
+    let swapped = compactor
+        .handle_compact(CompactInput {
+            session_id: "sess-c".to_owned(),
+            trigger: CompactTrigger::Auto,
+            context_tokens: 810,
+            context_window: 1000,
+            canonical: canonical.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(swapped, CompactOutcome::Applied { .. }));
+
+    // Verify organizer NEVER saw reduced §1§, and DID see §2§ + `<project_memory>`.
+    {
+        let seen = llm.seen_inputs.lock();
+        let joined_first = seen[0]
+            .iter()
+            .map(|m| format!("{m:?}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined_first.contains("secret noisy log"));
+        assert!(joined_first.contains("real architecture work on SQLite"));
+        assert!(joined_first.contains("<project_memory>"));
+    }
+
+    // Verify facts & stale signals persisted into SQLite!
+    let pending_facts = db.list_pending_facts("sess-c").unwrap();
+    assert_eq!(pending_facts.len(), 1);
+    assert!(pending_facts[0].fact.contains("WAL mode"));
+    let pending_stale = db.list_pending_stale_signals("sess-c").unwrap();
+    assert_eq!(pending_stale.len(), 1);
+    assert_eq!(pending_stale[0].memory_id, old_mem.id);
+
+    // Verify projected context now has `[sys][<project_memories>][c1][§4§][§5§]`.
+    let projected = runtime.project("sess-c", &canonical, None);
+    assert!(projected.iter().any(
+        |m| matches!(m, Message::User(u) if u.text().contains("<compartment_checkpoint seq=\"1\""))
+    ));
+    assert!(
+        projected
+            .iter()
+            .any(|m| matches!(m, Message::User(u) if u.text() == "§4§ tail question after 65%"))
+    );
+    assert!(
+        !projected
+            .iter()
+            .any(|m| matches!(m, Message::User(u) if u.text().contains("real architecture work")))
+    );
+
+    // Trigger a 2nd compaction via manual `/compact`: total tokens exceed the
+    // 180-token test budget, so compartment #1 is archived while #2 stays active!
+    let second = compactor
+        .handle_compact(CompactInput {
+            session_id: "sess-c".to_owned(),
+            trigger: CompactTrigger::Manual,
+            context_tokens: 400,
+            context_window: 1000,
+            canonical: canonical.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(second, CompactOutcome::Applied { .. }));
+
+    let active_comps = db.load_compartments("sess-c", false).unwrap();
+    let all_comps = db.load_compartments("sess-c", true).unwrap();
+    assert_eq!(all_comps.len(), 2);
+    assert_eq!(active_comps.len(), 1);
+    assert_eq!(active_comps[0].seq, 2);
+    assert!(all_comps[0].archived);
+
+    kernel.dispose().await;
+}

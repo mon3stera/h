@@ -169,6 +169,7 @@ struct SelectedProfile {
     auto_compact_token_limit: usize,
     tool_summary_turn_interval: std::num::NonZeroUsize,
     mcp_config: h_mcp::Config,
+    magic_context_config: h_magic_context::MagicContextConfig,
 }
 
 async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile> {
@@ -228,6 +229,7 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
         auto_compact_token_limit: config.auto_compact_token_limit(),
         tool_summary_turn_interval: config.tool_summary_turn_interval(),
         mcp_config: config.mcp().clone(),
+        magic_context_config: config.magic_context(),
     };
 
     tracing::info!(
@@ -261,6 +263,7 @@ struct ToolKernel {
 async fn build_tool_kernel(
     bridge: Bridge,
     mcp_config: h_mcp::Config,
+    magic_context_config: h_magic_context::MagicContextConfig,
     llm_service: LlmService,
     default_prompts: bool,
 ) -> anyhow::Result<ToolKernel> {
@@ -280,7 +283,9 @@ async fn build_tool_kernel(
     // whatever the earlier plugins already started.
     let mut fibers = vec![
         root.register(CoreToolsPlugin),
-        root.register(h_magic_context::MagicContextPlugin::default()),
+        root.register(h_magic_context::MagicContextPlugin::new(
+            magic_context_config,
+        )),
         root.register(h_mcp::McpPlugin),
     ];
 
@@ -370,11 +375,18 @@ pub(crate) async fn build_session(
         auto_compact_token_limit,
         tool_summary_turn_interval,
         mcp_config,
+        magic_context_config,
     } = select_profile(profile).await?;
 
     let default_prompts = id.is_none() && matches!(bootstrap, Bootstrap::Default);
-    let ToolKernel { kernel, prompts } =
-        build_tool_kernel(bridge, mcp_config, llm_service, default_prompts).await?;
+    let ToolKernel { kernel, prompts } = build_tool_kernel(
+        bridge,
+        mcp_config,
+        magic_context_config,
+        llm_service,
+        default_prompts,
+    )
+    .await?;
 
     let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
     let (start_tx, start_rx) = oneshot::channel();
