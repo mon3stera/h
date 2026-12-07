@@ -65,9 +65,12 @@ pub enum AgentViewEvent {
     /// Context compaction completed and replaced the previous context window.
     ContextCompacted,
     /// `completed` is true when the turn ended because the model finished
-    /// speaking, rather than because it failed part way through.
+    /// speaking, rather than because it failed part way through. `error`
+    /// carries the terminal failure message when the turn ended with an error.
     TurnFinished {
         completed: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Completed,
     #[serde(rename = "error")]
@@ -128,8 +131,18 @@ mod tests {
             json!({"type": "text_delta", "data": "hi"})
         );
         assert_eq!(
-            to_json(&AgentViewEvent::TurnFinished { completed: true }),
+            to_json(&AgentViewEvent::TurnFinished {
+                completed: true,
+                error: None,
+            }),
             json!({"type": "turn_finished", "data": {"completed": true}})
+        );
+        assert_eq!(
+            to_json(&AgentViewEvent::TurnFinished {
+                completed: false,
+                error: Some("provider failed".to_owned()),
+            }),
+            json!({"type": "turn_finished", "data": {"completed": false, "error": "provider failed"}})
         );
         assert_eq!(
             to_json(&AgentViewEvent::TokenUsage {

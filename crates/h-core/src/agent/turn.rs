@@ -332,10 +332,13 @@ where
 
         // Only a turn that ran to a final answer is worth summarising; one that
         // failed already reported why.
-        let completed = matches!(&result, Ok(metrics) if metrics.completion_reason == "final");
+        let (completed, error) = match &result {
+            Ok(metrics) => (metrics.completion_reason == "final", None),
+            Err(error) => (false, Some(error.to_string())),
+        };
 
         self.view_bus
-            .broadcast(AgentViewEvent::TurnFinished { completed });
+            .broadcast(AgentViewEvent::TurnFinished { completed, error });
 
         result.map(|_| ())
     }

@@ -63,6 +63,9 @@ pub struct LoopParams {
     /// Replay the whole conversation onto the view bus right after startup,
     /// so a frontend attaching to a resumed session sees the full transcript.
     pub rebroadcast_on_start: bool,
+    /// Whether to persist session archives (after each turn and on exit).
+    /// Headless runs set this to `false` so ephemeral prompts leave no archive.
+    pub archive: bool,
     /// Where sessions archive. `None` keeps the agent's default location.
     pub archive_dir: Option<PathBuf>,
 }
@@ -136,7 +139,8 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
             .with_view_bus(Arc::clone(&view_bus))
             .with_kernel_ctx(ctx.clone())
             .with_auto_compact_token_limit(self.params.auto_compact_token_limit)
-            .with_tool_summary_turn_interval(self.params.tool_summary_turn_interval);
+            .with_tool_summary_turn_interval(self.params.tool_summary_turn_interval)
+            .with_archiving(self.params.archive);
 
         if let Some(directory) = &self.params.archive_dir {
             agent.with_archive_dir(directory);
@@ -192,16 +196,22 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
 
             agent.run(command_rx).await;
 
-            let archived = agent.archive().await;
+            let archived = if params.archive {
+                let result = agent.archive().await;
 
-            if let Err(error) = &archived {
-                tracing::error!(
-                    event = "agent.archive.failed",
-                    operation = "archive",
-                    error_class = "archive_error",
-                    error = error.to_string(),
-                );
-            }
+                if let Err(error) = &result {
+                    tracing::error!(
+                        event = "agent.archive.failed",
+                        operation = "archive",
+                        error_class = "archive_error",
+                        error = error.to_string(),
+                    );
+                }
+
+                result
+            } else {
+                Ok(())
+            };
 
             let _ = done_tx.send(archived);
         });
@@ -295,6 +305,7 @@ mod tests {
                 auto_compact_token_limit: usize::MAX,
                 tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
                 rebroadcast_on_start: false,
+                archive: true,
                 archive_dir: None,
             },
             Box::new(|_agent| Box::pin(async { Ok(()) })),
@@ -373,6 +384,7 @@ mod tests {
                 auto_compact_token_limit: usize::MAX,
                 tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
                 rebroadcast_on_start: false,
+                archive: true,
                 archive_dir: None,
             },
             Box::new(|_agent| Box::pin(async { Ok(()) })),
@@ -596,6 +608,7 @@ mod tests {
                 auto_compact_token_limit: usize::MAX,
                 tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
                 rebroadcast_on_start: false,
+                archive: true,
                 archive_dir: Some(archive_dir.clone()),
             },
             Box::new(|_agent| Box::pin(async { Ok(()) })),

@@ -619,7 +619,7 @@ fn boundary_tokens(output: &[Message]) -> usize {
 
 fn turn_finished(events: &mut UnboundedReceiver<AgentViewEvent>) -> Option<bool> {
     std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
-        AgentViewEvent::TurnFinished { completed } => Some(completed),
+        AgentViewEvent::TurnFinished { completed, .. } => Some(completed),
         _ => None,
     })
 }
@@ -636,7 +636,7 @@ fn error_messages(events: &mut UnboundedReceiver<AgentViewEvent>) -> Vec<String>
 async fn receive_turn_finished(events: &mut UnboundedReceiver<AgentViewEvent>) -> bool {
     loop {
         match events.recv().await {
-            Some(AgentViewEvent::TurnFinished { completed }) => return completed,
+            Some(AgentViewEvent::TurnFinished { completed, .. }) => return completed,
             Some(_) => {}
             None => panic!("the view event stream closed before the turn finished"),
         }

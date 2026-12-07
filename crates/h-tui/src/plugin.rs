@@ -51,6 +51,10 @@ impl Plugin for TuiPlugin {
         ]
     }
 
+    fn provides(&self) -> Vec<ServiceKey> {
+        vec![ServiceKey::of::<UiDone>()]
+    }
+
     async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
         let (Some(view), Some(info)) = (ctx.get::<ViewEvents>(), ctx.get::<SessionInfo>()) else {
             anyhow::bail!("the TUI needs the view events and session info services");

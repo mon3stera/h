@@ -5,6 +5,7 @@ use clap::Parser;
 use h_core::{
     agent::Agent,
     event::{AgentCommand, AgentViewEvent},
+    headless::{HeadlessPlugin, HeadlessResult},
     interaction::{Bridge, Request},
     loop_plugin::{
         AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
@@ -115,12 +116,33 @@ async fn run_prompt(
     profile: Option<&str>,
     bootstrap: Bootstrap,
 ) -> anyhow::Result<()> {
-    let (agent, kernel) = build_headless(profile, bootstrap).await?;
+    let SessionHandles {
+        kernel,
+        done_rx,
+        frontend,
+        ..
+    } = build_session(None, profile, bootstrap, Frontend::Headless(prompt)).await?;
+
+    let SessionFrontend::Headless { result_rx } = frontend else {
+        unreachable!("the headless frontend was requested");
+    };
 
     tracing::info!(event = "app.ready", mode = "headless");
 
-    let response = h_core::headless::run(agent, prompt).await;
+    let response = match result_rx.await {
+        Ok(result) => result,
+        Err(error) => Err(anyhow::anyhow!(error.to_string())),
+    };
+    let done = match done_rx.await {
+        Ok(result) => result,
+        Err(error) => Err(anyhow::anyhow!(error.to_string())),
+    };
+
     kernel.dispose().await;
+
+    // Surface an early loop error (e.g., initialization failure) before the
+    // headless frontend's downstream "loop exited" error.
+    done?;
     let response = response?;
 
     let mut stdout = std::io::stdout().lock();
@@ -216,7 +238,6 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
 /// What the tool kernel hands back to its host.
 struct ToolKernel {
     kernel: Kernel,
-    sink: ToolSink,
     prompts: PromptSink,
 }
 
@@ -233,7 +254,7 @@ async fn build_tool_kernel(
     let sink = ToolSink::new();
     let prompts = PromptSink::new();
 
-    root.provide(Arc::new(sink.clone())).await;
+    root.provide(Arc::new(sink)).await;
     root.provide(Arc::new(prompts.clone())).await;
     root.provide(Arc::new(bridge)).await;
     root.provide(Arc::new(mcp_config)).await;
@@ -256,20 +277,17 @@ async fn build_tool_kernel(
 
     tracing::info!(event = "agent.plugins.ready");
 
-    Ok(ToolKernel {
-        kernel,
-        sink,
-        prompts,
-    })
+    Ok(ToolKernel { kernel, prompts })
 }
 
 /// Which frontend a session assembles for.
-#[derive(Clone, Copy)]
 pub(crate) enum Frontend {
     /// The interactive terminal UI, running as a kernel plugin.
     Tui,
     /// A serve protocol session, driven by a remote client.
     Serve,
+    /// A single-prompt non-interactive run, running as a kernel plugin.
+    Headless(String),
 }
 
 /// The frontend-specific handles a session hands its host.
@@ -285,6 +303,10 @@ pub(crate) enum SessionFrontend {
         command_tx: mpsc::Sender<AgentCommand>,
         view_rx: mpsc::UnboundedReceiver<AgentViewEvent>,
         interaction_rx: mpsc::Receiver<Request>,
+    },
+    /// The headless plugin submits one prompt and returns its final text reply.
+    Headless {
+        result_rx: oneshot::Receiver<anyhow::Result<String>>,
     },
 }
 
@@ -318,13 +340,12 @@ pub(crate) async fn build_session(
         mcp_config,
     } = select_profile(profile).await?;
 
-    let ToolKernel {
-        kernel, prompts, ..
-    } = build_tool_kernel(bridge, mcp_config).await?;
+    let ToolKernel { kernel, prompts } = build_tool_kernel(bridge, mcp_config).await?;
 
     let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
     let (start_tx, start_rx) = oneshot::channel();
     let rebroadcast_on_start = id.is_some();
+    let archive = !matches!(frontend, Frontend::Headless(_));
     let id = id.map(str::to_owned);
 
     let root = kernel.root_ctx();
@@ -348,6 +369,7 @@ pub(crate) async fn build_session(
             auto_compact_token_limit,
             tool_summary_turn_interval,
             rebroadcast_on_start,
+            archive,
             archive_dir: None,
         },
         bootstrap_fn,
@@ -410,6 +432,31 @@ pub(crate) async fn build_session(
             view_rx: view_events.0.subscribe(),
             interaction_rx,
         },
+        Frontend::Headless(prompt) => {
+            // Headless runs cannot answer interactive ask prompts; dropping the
+            // receiver makes the ask tool fail fast if the model invokes it.
+            drop(interaction_rx);
+
+            let headless = root.register(HeadlessPlugin::new(command_tx, prompt));
+
+            if let Err(error) = headless.wait_ready().await {
+                kernel.dispose().await;
+                return Err(error);
+            }
+
+            let result = headless.ctx().get::<HeadlessResult>().ok_or_else(|| {
+                anyhow::anyhow!("the headless plugin did not publish its result slot")
+            })?;
+
+            let result_rx = result
+                .0
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("the headless result slot is missing"))?;
+
+            SessionFrontend::Headless { result_rx }
+        }
     };
 
     // Every frontend is wired; the loop may now initialize and run.
@@ -422,43 +469,6 @@ pub(crate) async fn build_session(
         done_rx,
         frontend,
     })
-}
-
-/// Assembles the ephemeral headless path: an `Agent` the host drives directly
-/// through `headless::run`, without the loop plugin.
-async fn build_headless(
-    profile: Option<&str>,
-    bootstrap: Bootstrap,
-) -> anyhow::Result<(Agent<provider::Client>, Kernel)> {
-    let (bridge, interaction_rx) = Bridge::new();
-    drop(interaction_rx);
-
-    let SelectedProfile {
-        provider,
-        auto_compact_token_limit,
-        tool_summary_turn_interval,
-        mcp_config,
-        ..
-    } = select_profile(profile).await?;
-
-    let ToolKernel {
-        kernel,
-        sink,
-        prompts,
-    } = build_tool_kernel(bridge, mcp_config).await?;
-
-    let mut agent = Agent::new(provider);
-    agent
-        .with_auto_compact_token_limit(auto_compact_token_limit)
-        .with_tool_summary_turn_interval(tool_summary_turn_interval);
-    agent.adopt_tools(&sink);
-
-    let root = kernel.root_ctx();
-    agent.with_kernel_ctx(root.fork("agent").ctx());
-
-    bootstrap_agent(&mut agent, prompts, None, bootstrap).await?;
-
-    Ok((agent, kernel))
 }
 
 /// The session bootstrap: resume, or seed the system prompt from the

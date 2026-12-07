@@ -113,7 +113,10 @@ async fn escape_cancels_the_turn_and_drops_the_pending_question() {
     );
     assert_eq!(received.recv().await, Some(AgentCommand::Cancel));
 
-    app.handle_agent_event(AgentViewEvent::TurnFinished { completed: false });
+    app.handle_agent_event(AgentViewEvent::TurnFinished {
+        completed: false,
+        error: None,
+    });
 
     assert!(!app.is_asking());
     assert!(

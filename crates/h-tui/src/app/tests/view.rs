@@ -13,7 +13,10 @@ async fn a_finished_turn_leaves_a_summary_in_the_transcript() {
         context: Some(2_400),
         turn: Some(5_500),
     });
-    app.handle_agent_event(AgentViewEvent::TurnFinished { completed: true });
+    app.handle_agent_event(AgentViewEvent::TurnFinished {
+        completed: true,
+        error: None,
+    });
 
     assert!(
         drawn(&mut app, &mut terminal)
@@ -28,7 +31,10 @@ async fn a_failed_turn_is_not_summarised() {
     let (mut app, mut terminal) = app_with_size(40, 10);
 
     app.handle_agent_event(AgentViewEvent::TurnStart);
-    app.handle_agent_event(AgentViewEvent::TurnFinished { completed: false });
+    app.handle_agent_event(AgentViewEvent::TurnFinished {
+        completed: false,
+        error: None,
+    });
 
     assert!(
         !drawn(&mut app, &mut terminal)

@@ -51,6 +51,7 @@ pub struct Agent<P> {
     compact_available: bool,
     tool_summary_turn_interval: NonZeroUsize,
     archive_dir: PathBuf,
+    archive_enabled: bool,
     /// The most recent provider-reported context size, when one exists. `None`
     /// means the context has no measured base yet (or it was invalidated by a
     /// compaction) and all counts come from the local estimator.
@@ -77,6 +78,7 @@ where
             tool_summary_turn_interval: NonZeroUsize::new(DEFAULT_TOOL_SUMMARY_TURN_INTERVAL)
                 .expect("the default tool summary interval is non-zero"),
             archive_dir: archive_dir(),
+            archive_enabled: true,
             authoritative: None,
         }
     }
@@ -135,6 +137,14 @@ where
 
     pub fn with_archive_dir(&mut self, directory: impl Into<PathBuf>) -> &mut Self {
         self.archive_dir = directory.into();
+        self
+    }
+
+    /// Enables or disables automatic session archiving after each turn in
+    /// [`Agent::run`]. Headless sessions disable archiving so ephemeral runs
+    /// do not pollute the session history.
+    pub fn with_archiving(&mut self, enabled: bool) -> &mut Self {
+        self.archive_enabled = enabled;
         self
     }
 
@@ -254,8 +264,11 @@ where
                 AgentCommand::Prompt(prompt) => {
                     let cancellation = CancellationToken::new();
                     let result = {
-                        let turn =
-                            self.continue_turn_with_persistence(prompt, cancellation.clone(), true);
+                        let turn = self.continue_turn_with_persistence(
+                            prompt,
+                            cancellation.clone(),
+                            self.archive_enabled,
+                        );
                         tokio::pin!(turn);
 
                         loop {

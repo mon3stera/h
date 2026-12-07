@@ -19,7 +19,7 @@ impl App {
                 // wave starts moving through it.
                 self.chase = 0;
             }
-            AgentViewEvent::TurnFinished { completed } => {
+            AgentViewEvent::TurnFinished { completed, .. } => {
                 // A cancelled `ask` keeps its reply sender alive until the
                 // agent has observed cancellation and written the interrupted
                 // tool result. Dropping it earlier could race into an ordinary

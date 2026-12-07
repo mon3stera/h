@@ -755,7 +755,10 @@ mod view_event_tests {
         .unwrap();
         reduce_view_event(
             &mut state,
-            AgentViewEvent::TurnFinished { completed: false },
+            AgentViewEvent::TurnFinished {
+                completed: false,
+                error: None,
+            },
         )
         .unwrap();
 

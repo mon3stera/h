@@ -40,10 +40,13 @@ async fn cancellation_between_events_drops_the_stream_and_keeps_user_prompts() {
     assert!(seen.iter().any(
         |event| matches!(event, AgentViewEvent::Err(message) if message == "Interrupted by user")
     ));
-    assert!(
-        seen.iter()
-            .any(|event| matches!(event, AgentViewEvent::TurnFinished { completed: false }))
-    );
+    assert!(seen.iter().any(|event| matches!(
+        event,
+        AgentViewEvent::TurnFinished {
+            completed: false,
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
