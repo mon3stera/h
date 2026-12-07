@@ -296,6 +296,8 @@ mod tests {
         )))))
         .await;
 
+        let archive_dir =
+            std::env::temp_dir().join(format!("h-loop-plugin-test-{}", uuid::Uuid::new_v4()));
         let plugin = AgentLoopPlugin::new(
             TextProvider {
                 requests: AtomicUsize::new(0),
@@ -306,7 +308,7 @@ mod tests {
                 tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
                 rebroadcast_on_start: false,
                 archive: true,
-                archive_dir: None,
+                archive_dir: Some(archive_dir.clone()),
             },
             Box::new(|_agent| Box::pin(async { Ok(()) })),
         );
@@ -354,6 +356,7 @@ mod tests {
         assert!(saw_text, "the response reached the view bus");
 
         kernel.dispose().await;
+        let _ = std::fs::remove_dir_all(&archive_dir);
     }
 
     #[tokio::test]
@@ -375,6 +378,8 @@ mod tests {
         )))))
         .await;
 
+        let archive_dir =
+            std::env::temp_dir().join(format!("h-loop-plugin-test-{}", uuid::Uuid::new_v4()));
         let plugin = AgentLoopPlugin::new(
             TextProvider {
                 requests: AtomicUsize::new(0),
@@ -385,7 +390,7 @@ mod tests {
                 tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
                 rebroadcast_on_start: false,
                 archive: true,
-                archive_dir: None,
+                archive_dir: Some(archive_dir.clone()),
             },
             Box::new(|_agent| Box::pin(async { Ok(()) })),
         );
@@ -409,6 +414,7 @@ mod tests {
         assert!(error.to_string().contains("start signal"));
 
         kernel.dispose().await;
+        let _ = std::fs::remove_dir_all(&archive_dir);
     }
 
     #[tokio::test]
@@ -646,21 +652,23 @@ mod tests {
         assert_eq!(pre_request_hits.load(Ordering::SeqCst), 2);
         assert_eq!(post_step_hits.load(Ordering::SeqCst), 2);
 
-        let seen = seen_messages.lock().expect("seen_messages lock");
-        assert_eq!(seen.len(), 2);
-        assert!(
-            seen[0]
-                .iter()
-                .any(|m| matches!(m, Message::System(s) if s == "middleware-tag")),
-            "AgentPreRequest middleware should have injected a system message"
-        );
-        assert!(
-            seen[1].iter().any(|m| matches!(
-                m,
-                Message::ToolCallResult { output, .. } if output.contains("denied by sibling plugin")
-            )),
-            "denied tool result should be fed back to the provider"
-        );
+        {
+            let seen = seen_messages.lock().expect("seen_messages lock");
+            assert_eq!(seen.len(), 2);
+            assert!(
+                seen[0]
+                    .iter()
+                    .any(|m| matches!(m, Message::System(s) if s == "middleware-tag")),
+                "AgentPreRequest middleware should have injected a system message"
+            );
+            assert!(
+                seen[1].iter().any(|m| matches!(
+                    m,
+                    Message::ToolCallResult { output, .. } if output.contains("denied by sibling plugin")
+                )),
+                "denied tool result should be fed back to the provider"
+            );
+        }
 
         kernel.dispose().await;
         let _ = std::fs::remove_dir_all(&archive_dir);

@@ -227,15 +227,17 @@ Persistent instructions can be placed in `.h/AGENTS.md`, `~/.h/AGENTS.md`, or
 
 ```text
 .
-├── src/             CLI entry point, configuration wiring, and logging
-├── crates/h-core/   Agent runtime, context, providers, tools, and Skills
-├── crates/h-mcp/    MCP configuration, stdio clients, and Agent tool adapters
-├── crates/h-memory/ Persistent user and project memory
-└── crates/h-tui/    Terminal UI and rendering
+├── src/                  CLI entry point, chorda session wiring, `h serve`, and logging
+├── crates/h-core/        Agent runtime, context, providers, tools, Skills, and core plugins
+├── crates/h-mcp/         MCP configuration, stdio clients, and chorda plugin
+├── crates/h-memory/      Persistent user and project memory chorda plugin
+├── crates/h-tui/         Interactive terminal UI chorda plugin
+└── extensions/h-vscode/  VS Code chat extension backed by `h serve`
 ```
 
-`h-core` is independent of the terminal UI so other frontends can reuse the
-agent runtime in the future.
+Subsystems (core tools, startup prompts, memory, MCP servers, the main agent
+loop, and the TUI/headless frontends) run as `chorda` plugins so frontends and
+extensions can compose and intercept the runtime cleanly.
 
 ## Memory
 

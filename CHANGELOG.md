@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Unified `chorda` plugin architecture**: headless runs (`h -p`) now run
+  through `AgentLoopPlugin` via `HeadlessPlugin`, sharing session assembly with
+  the TUI and `h serve`; built-in startup system prompts (harness rules,
+  instruction files, Skills catalog, workspace info) run as slot-ordered
+  `chorda` plugins over `PromptSink` so prompt-cache prefixes stay
+  deterministic across concurrent startup; and the legacy
+  `Agent::with_internal_tools` entry point has been removed.
 - **Unlimited turn rounds**: a turn no longer stops after 100 provider
   requests; long agentic runs with many tool calls can continue as long as
   they make progress. The previous runaway backstop is removed.
@@ -55,6 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming that profile (`h --profile deepseek --resume`). The picker filters by
   the selected profile's upstream, and replay is still refused when an explicit
   id does not match it.
+
+### Fixed
+
+- **Pipeline extension points in `AgentLoopPlugin`**: `AgentLoopPlugin` now
+  attaches its kernel context to `Agent`, so `AgentPreRequest`,
+  `AgentToolGate`, and `AgentPostStep` middlewares registered by sibling
+  plugins fire during interactive, `h serve`, and headless sessions.
+- **macOS `tmux` test path normalization**: trimmed trailing slashes on
+  `env::temp_dir()` so the `tmux` shell-state test passes on macOS.
 
 ## [0.4.0] - 2026-08-01
 
