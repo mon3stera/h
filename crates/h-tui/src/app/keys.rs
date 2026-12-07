@@ -1,0 +1,239 @@
+//! Keyboard, mouse, and paste handling, and sending what the user submits.
+
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
+use tokio::sync::mpsc::Sender;
+
+use h_core::{command::Command, event::AgentCommand, input::UserInput};
+
+use crate::{
+    choice_list::ChoiceEvent,
+    clipboard::{self, Content as ClipboardContent},
+    command::CommandEvent,
+    ui::RenderUnit,
+};
+
+use super::{App, Flow};
+
+/// How far the transcript moves for one page key.
+const PAGE: isize = 10;
+
+/// Rows per notch of the wheel.
+const WHEEL_STEP: isize = 3;
+
+impl App {
+    pub(super) async fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        commands: &Sender<AgentCommand>,
+    ) -> Flow {
+        if key.kind == KeyEventKind::Release {
+            return Flow::Continue;
+        }
+
+        // Quitting outranks the question; the agent learns the answer was
+        // abandoned when the reply channel closes with the process.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Flow::Quit;
+        }
+
+        if self.asking.is_some() && key.code == KeyCode::Esc {
+            // Keep an outstanding ask alive until TurnFinished so cancellation
+            // wins over its reply channel closing; the agent can then record
+            // the canonical interrupted ToolResult.
+            self.cancel(commands).await;
+
+            return Flow::Continue;
+        }
+
+        // An unanswered question owns the keyboard.
+        if let Some(asking) = &mut self.asking {
+            match asking.list.handle_key(key) {
+                ChoiceEvent::Idle => {}
+                ChoiceEvent::Submitted(outcome) => self.answer(outcome),
+                // Dropping the reply channel is how the tool hears "dismissed".
+                ChoiceEvent::Dismissed => self.asking = None,
+            }
+
+            return Flow::Continue;
+        }
+
+        if self.pending_command.is_some() {
+            if key.code == KeyCode::Esc {
+                self.cancel(commands).await;
+            }
+
+            return Flow::Continue;
+        }
+
+        if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.paste_clipboard().await;
+
+            return Flow::Continue;
+        }
+
+        self.update_command_menu();
+
+        match self.command_menu.handle_key(key) {
+            CommandEvent::Ignored => {}
+            CommandEvent::Consumed => return Flow::Continue,
+            CommandEvent::Complete(command) => {
+                self.input.replace(command.label());
+                self.command_menu.update(command.label());
+
+                return Flow::Continue;
+            }
+            CommandEvent::Submit(command) => {
+                self.input.replace(command.label());
+
+                if let Some(input) = self.input.take() {
+                    self.command_menu.reset();
+                    self.submit(input, commands).await;
+                }
+
+                return Flow::Continue;
+            }
+        }
+
+        if key.code == KeyCode::Esc && self.input.attachments_focused() {
+            self.input.handle_key(key);
+
+            return Flow::Continue;
+        }
+
+        if key.code == KeyCode::Esc {
+            self.cancel(commands).await;
+
+            return Flow::Continue;
+        }
+
+        let page = self.viewport as isize;
+
+        match key.code {
+            KeyCode::PageUp => self.transcript.scroll(-page, self.viewport as usize),
+            KeyCode::PageDown => self.transcript.scroll(page, self.viewport as usize),
+            // Plain Up and Down belong to the prompt box; scrolling takes Shift.
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.transcript.scroll(-PAGE, self.viewport as usize);
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.transcript.scroll(PAGE, self.viewport as usize);
+            }
+            _ => {
+                if let Some(input) = self.input.handle_key(key) {
+                    self.submit(input, commands).await;
+                }
+
+                self.update_command_menu();
+            }
+        }
+
+        Flow::Continue
+    }
+
+    async fn submit(&mut self, input: UserInput, commands: &Sender<AgentCommand>) {
+        if self.pending_command.is_some() {
+            tracing::warn!(event = "ui.submission_blocked", reason = "command_pending",);
+
+            return;
+        }
+
+        let text = input.text();
+        if !input.has_images()
+            && let Some(command) = Command::parse(&text)
+        {
+            tracing::info!(event = "ui.command_submitted", command = command.label());
+
+            match commands.send(AgentCommand::Run(command)).await {
+                Ok(()) => self.pending_command = Some(command),
+                Err(_) => {
+                    tracing::warn!(
+                        event = "ui.command_send.failed",
+                        operation = "command_channel_send",
+                        error_class = "command_channel_closed"
+                    );
+                }
+            }
+
+            return;
+        }
+
+        // Echo it locally: nothing on the event bus carries the user's own turn
+        // back to the view.
+        self.state.push_unit(RenderUnit::Prompt(input.display()));
+
+        // A prompt is why the newest output matters, so follow it again.
+        self.transcript.pin();
+
+        tracing::info!(event = "ui.prompt_submitted");
+
+        if commands.send(AgentCommand::Prompt(input)).await.is_err() {
+            tracing::warn!(
+                event = "ui.prompt_send.failed",
+                operation = "prompt_channel_send",
+                error_class = "prompt_channel_closed"
+            );
+        }
+    }
+
+    async fn paste_clipboard(&mut self) {
+        match clipboard::read().await {
+            Ok(ClipboardContent::Image(image)) => self.input.add_image(image),
+            Ok(ClipboardContent::Text(text)) => self.input.insert_text(&text),
+            Err(error) => {
+                self.state
+                    .push_unit(RenderUnit::Err(format!("Clipboard: {error}")));
+                self.transcript.pin();
+            }
+        }
+
+        self.update_command_menu();
+    }
+
+    pub(super) fn handle_paste(&mut self, text: &str) {
+        if self.asking.is_some() || self.pending_command.is_some() {
+            return;
+        }
+
+        self.input.insert_text(text);
+        self.update_command_menu();
+    }
+
+    fn update_command_menu(&mut self) {
+        if self.input.has_images() {
+            self.command_menu.reset();
+        } else {
+            self.command_menu.update(&self.input.text());
+        }
+    }
+
+    async fn cancel(&self, commands: &Sender<AgentCommand>) {
+        tracing::info!(event = "ui.turn_cancel_requested");
+
+        if commands.send(AgentCommand::Cancel).await.is_err() {
+            tracing::warn!(
+                event = "ui.turn_cancel_send.failed",
+                operation = "command_channel_send",
+                error_class = "command_channel_closed"
+            );
+        }
+    }
+
+    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.asking.is_none() && self.pending_command.is_none() && self.input.handle_mouse(mouse)
+        {
+            self.update_command_menu();
+
+            return;
+        }
+
+        let step = match mouse.kind {
+            MouseEventKind::ScrollUp => -WHEEL_STEP,
+            MouseEventKind::ScrollDown => WHEEL_STEP,
+            _ => return,
+        };
+
+        self.transcript.scroll(step, self.viewport as usize);
+    }
+}
