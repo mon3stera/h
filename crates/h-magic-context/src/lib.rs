@@ -11,6 +11,7 @@ pub mod recall;
 pub mod scope;
 pub mod score;
 pub mod tokenize;
+pub mod tools;
 
 #[cfg(test)]
 mod tests;

@@ -368,3 +368,144 @@ fn dream_lease_prevents_concurrent_double_acquisition() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn ctx_memory_search_and_delete_tools_work_end_to_end() {
+    use h_core::tool::TypedTool;
+
+    use crate::tools::memory::{
+        CtxDeleteArgs, CtxDeleteTool, CtxMemoryArgs, CtxMemoryTool, CtxSearchArgs, CtxSearchTool,
+        MemoryWriteMethod,
+    };
+
+    let db = Db::open_in_memory().unwrap();
+    let recall = RecallEngine::new(db.clone(), MemoryConfig::default()).unwrap();
+
+    let mem_tool = CtxMemoryTool::new(recall.clone(), "/repo/demo");
+    let search_tool = CtxSearchTool::new(recall.clone(), "/repo/demo");
+    let del_tool = CtxDeleteTool::new(recall.clone());
+
+    let created = mem_tool
+        .call(CtxMemoryArgs {
+            method: MemoryWriteMethod::Write,
+            id: None,
+            summary: "SQLite WAL mode enabled".to_owned(),
+            content: "All sessions share ~/.h/h.db in WAL mode with busy_timeout=5000.".to_owned(),
+            category: MemoryCategory::Architecture,
+            importance: Some(8.0),
+        })
+        .await
+        .unwrap();
+    let created_id = created.value().id;
+    assert_eq!(created.value().scope_path.as_deref(), Some("/repo/demo"));
+
+    // Update by id.
+    let updated = mem_tool
+        .call(CtxMemoryArgs {
+            method: MemoryWriteMethod::Update,
+            id: Some(created_id),
+            summary: "SQLite WAL + FTS5 enabled".to_owned(),
+            content: "WAL mode with CJK+ASCII FTS5 shadow index.".to_owned(),
+            category: MemoryCategory::Architecture,
+            importance: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.value().id, created_id);
+    assert_eq!(updated.value().importance, 8.0);
+
+    // Search by exact id returns full content.
+    let by_id = search_tool
+        .call(CtxSearchArgs {
+            keywords: None,
+            id: Some(created_id),
+            category: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_id.value().results.len(), 1);
+    assert!(by_id.value().results[0].content.contains("FTS5 shadow"));
+
+    // Search by keywords also finds it.
+    let by_kw = search_tool
+        .call(CtxSearchArgs {
+            keywords: Some("FTS5 shadow".to_owned()),
+            id: None,
+            category: Some(MemoryCategory::Architecture),
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_kw.value().results.len(), 1);
+    assert_eq!(by_kw.value().results[0].id, created_id);
+
+    // Delete removes it cleanly.
+    let deleted = del_tool
+        .call(CtxDeleteArgs { id: created_id })
+        .await
+        .unwrap();
+    assert!(deleted.value().deleted);
+    assert!(db.get_memory(created_id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn plugin_registers_tools_and_injects_policy_and_project_memories() {
+    use chorda::Kernel;
+    use h_core::{plugin::PromptSink, tool::ToolSink};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("h.db");
+
+    // Pre-seed one global preference so startup injection has content.
+    let seed_db = Db::open(&db_path).unwrap();
+    let seed_recall = RecallEngine::new(seed_db, MemoryConfig::default()).unwrap();
+    seed_recall
+        .write_memory(NewMemory {
+            category: MemoryCategory::Preferences,
+            scope_path: "/unused".to_owned(),
+            summary: "Reply concisely in Chinese".to_owned(),
+            content: "User prefers concise Chinese responses.".to_owned(),
+            importance: 9.0,
+        })
+        .await
+        .unwrap();
+
+    let cfg = crate::config::MagicContextConfig {
+        memory: MemoryConfig {
+            db_path: db_path.to_string_lossy().into_owned(),
+            ..MemoryConfig::default()
+        },
+        ..crate::config::MagicContextConfig::default()
+    };
+
+    let kernel = Kernel::new();
+    let root = kernel.root_ctx();
+    let tools = ToolSink::new();
+    let prompts = PromptSink::new();
+
+    root.provide(Arc::new(tools.clone())).await;
+    root.provide(Arc::new(prompts.clone())).await;
+
+    let fiber = root.register(crate::MagicContextPlugin::new(cfg));
+    fiber.wait_ready().await.unwrap();
+
+    let registered: Vec<String> = tools
+        .take()
+        .into_iter()
+        .map(|c| c.tool.name().to_owned())
+        .collect();
+    assert!(registered.contains(&"ctx_memory".to_owned()));
+    assert!(registered.contains(&"ctx_search".to_owned()));
+    assert!(registered.contains(&"ctx_delete".to_owned()));
+
+    let composed = prompts.compose().join("\n");
+    assert!(composed.contains("<memory_policy>"));
+    assert!(composed.contains("ctx_search"));
+    assert!(composed.contains("<project_memories>"));
+    assert!(composed.contains("Reply concisely in Chinese"));
+    assert!(!composed.contains("User prefers concise Chinese responses."));
+
+    kernel.dispose().await;
+}
