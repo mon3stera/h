@@ -10,6 +10,7 @@ pub mod plugin;
 pub mod recall;
 pub mod scope;
 pub mod score;
+pub mod session_state;
 pub mod tokenize;
 pub mod tools;
 

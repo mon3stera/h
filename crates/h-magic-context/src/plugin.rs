@@ -4,17 +4,24 @@
 use std::{env, sync::Arc};
 
 use chorda::{Ctx, Dependency, Plugin, ServiceKey};
-use chrono::Utc;
-use h_core::{plugin::PromptSink, tool::ToolSink};
+use h_core::{
+    pipeline::{
+        AgentSessionBound, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted,
+        ContextProjectorService,
+    },
+    plugin::PromptSink,
+    tool::ToolSink,
+};
 
 use crate::{
     config::MagicContextConfig,
     db::Db,
     recall::RecallEngine,
     scope::resolve_scope_path,
+    session_state::{SessionRuntime, SessionRuntimeService},
     tools::{
-        CtxDeletePresenter, CtxDeleteTool, CtxMemoryPresenter, CtxMemoryTool, CtxSearchPresenter,
-        CtxSearchTool,
+        CtxDeletePresenter, CtxDeleteTool, CtxExpandPresenter, CtxExpandTool, CtxMemoryPresenter,
+        CtxMemoryTool, CtxReducePresenter, CtxReduceTool, CtxSearchPresenter, CtxSearchTool,
     },
 };
 
@@ -24,13 +31,22 @@ Persistent memories are stored in SQLite across five categories:
 - `ARCHITECTURE`, `CONSTRAINTS`, `CONVENTIONS`, `ENVIRONMENT`: scoped to the current project directory.
 - `PREFERENCES`: shared globally across all projects.
 
-Auto-injected `<project_memories>` lists only `id`, `category`, and `summary` (capped at 4,000 tokens). Use `ctx_search(id=...)` to read the full `content` of any listed memory, or `ctx_search(keywords=...)` to search both active and archived memories (recalled archived memories are automatically restored).
+Auto-injected `<project_memories>` lists only `id`, `category`, and `summary` (capped at 4,000 tokens) and is refreshed at session startup and compartment replacement. Use `ctx_search(id=...)` to read the full `content` of any listed memory, or `ctx_search(keywords=...)` to search both active and archived memories (recalled archived memories are automatically restored).
 
 Mandatory rule before calling `ctx_memory`:
 1. ALWAYS call `ctx_search(...)` first to inspect similar or potentially conflicting memories.
 2. If an existing memory covers the topic or is now contradicted/outdated, update it (`method=\"update\"`, passing its `id`) or delete it (`ctx_delete(id=...)`) instead of creating duplicates.
 3. Only persist durable facts, decisions, constraints, conventions, environment details, or user preferences — never transient task progress or secrets.
 </memory_policy>";
+
+pub const PARAGRAPH_POLICY_PROMPT: &str = "\
+<paragraph_control>
+Every conversation message (user prompts, assistant replies, tool calls, and tool outputs) carries a session-local monotonic paragraph number formatted as `§N§` (for tool outputs, `[call §M§ / result §N§]`). All original paragraphs are persisted in SQLite.
+
+- Call `ctx_reduce` with paragraph numbers or ranges (e.g. `\"1, 2, 4-10\"`) whenever earlier exploration, verbose logs, failed attempts, or superseded tool outputs are no longer needed. Reduced paragraphs are collapsed to a compact placeholder and excluded from future context compaction.
+- Call `ctx_expand` with paragraph numbers or ranges (e.g. `\"1\"` or `\"4-10\"`) whenever you need the verbatim original content of any reduced or compacted paragraph.
+- Do not prefix your own replies with `§N§`; numbers are assigned automatically.
+</paragraph_control>";
 
 /// Chorda service exposing the resolved project `scope_path`.
 #[derive(Clone, Debug)]
@@ -65,6 +81,8 @@ impl Plugin for MagicContextPlugin {
             ServiceKey::of::<Db>(),
             ServiceKey::of::<RecallEngine>(),
             ServiceKey::of::<ScopePath>(),
+            ServiceKey::of::<SessionRuntimeService>(),
+            ServiceKey::of::<ContextProjectorService>(),
         ]
     }
 
@@ -77,15 +95,21 @@ impl Plugin for MagicContextPlugin {
         let scope_path = resolve_scope_path(&cwd)?;
         let db = Db::open(self.config.memory.resolved_db_path())?;
         let recall = RecallEngine::new(db.clone(), self.config.memory.clone())?;
+        let runtime = Arc::new(SessionRuntime::new(
+            db.clone(),
+            recall.clone(),
+            self.config.clone(),
+            scope_path.clone(),
+        )?);
 
-        // Contribute memory usage policy + startup `<project_memories>` snapshot.
+        // Static policies live in PromptSink (cache-stable). The dynamic
+        // `<project_memories>` block is injected by `SessionRuntime::project`
+        // right after the static system messages and refreshed at startup and
+        // compartment swap-in.
         prompts.push(MEMORY_POLICY_PROMPT);
-        let injected = recall.build_injected_memories(&scope_path, Utc::now())?;
-        if !injected.xml.is_empty() {
-            prompts.push(injected.xml);
-        }
+        prompts.push(PARAGRAPH_POLICY_PROMPT);
 
-        // Register memory tools.
+        // Register memory & paragraph control tools.
         tools.push_with_presenter(
             CtxMemoryTool::new(recall.clone(), scope_path.clone()),
             CtxMemoryPresenter,
@@ -95,10 +119,71 @@ impl Plugin for MagicContextPlugin {
             CtxSearchPresenter,
         );
         tools.push_with_presenter(CtxDeleteTool::new(recall.clone()), CtxDeletePresenter);
+        tools.push_with_presenter(CtxReduceTool::new(Arc::clone(&runtime)), CtxReducePresenter);
+        tools.push_with_presenter(CtxExpandTool::new(Arc::clone(&runtime)), CtxExpandPresenter);
+
+        // Subscribe to agent lifecycle events so session binding and SQLite
+        // activity tracking stay in sync automatically.
+        {
+            let runtime = Arc::clone(&runtime);
+            ctx.on::<AgentSessionBound, _, _>(move |event| {
+                let runtime = Arc::clone(&runtime);
+                let session_id = event.0.session_id.clone();
+                async move {
+                    if let Err(error) = runtime.bind_session(&session_id) {
+                        tracing::warn!(
+                            event = "magic_context.session_bind.failed",
+                            session_id,
+                            error = error.to_string(),
+                        );
+                    }
+                }
+            });
+        }
+        {
+            let db = db.clone();
+            let scope = scope_path.clone();
+            ctx.on::<AgentTurnStarted, _, _>(move |event| {
+                let db = db.clone();
+                let scope = scope.clone();
+                let session_id = event.0.session_id.clone();
+                async move {
+                    let _ = db.upsert_session(&session_id, &scope, "running", true);
+                }
+            });
+        }
+        {
+            let db = db.clone();
+            let scope = scope_path.clone();
+            ctx.on::<AgentTurnFinished, _, _>(move |event| {
+                let db = db.clone();
+                let scope = scope.clone();
+                let session_id = event.0.session_id.clone();
+                async move {
+                    let _ = db.upsert_session(&session_id, &scope, "idle", true);
+                }
+            });
+        }
+        {
+            let db = db.clone();
+            let scope = scope_path.clone();
+            ctx.on::<AgentSessionClosed, _, _>(move |event| {
+                let db = db.clone();
+                let scope = scope.clone();
+                let session_id = event.0.session_id.clone();
+                async move {
+                    let _ = db.upsert_session(&session_id, &scope, "stopped", false);
+                }
+            });
+        }
 
         ctx.provide(Arc::new(db)).await;
         ctx.provide(Arc::new(recall)).await;
         ctx.provide(Arc::new(ScopePath(scope_path))).await;
+        ctx.provide(Arc::new(SessionRuntimeService(Arc::clone(&runtime))))
+            .await;
+        ctx.provide(Arc::new(ContextProjectorService(runtime)))
+            .await;
 
         Ok(())
     }

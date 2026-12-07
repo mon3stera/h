@@ -499,13 +499,168 @@ async fn plugin_registers_tools_and_injects_policy_and_project_memories() {
     assert!(registered.contains(&"ctx_memory".to_owned()));
     assert!(registered.contains(&"ctx_search".to_owned()));
     assert!(registered.contains(&"ctx_delete".to_owned()));
+    assert!(registered.contains(&"ctx_reduce".to_owned()));
+    assert!(registered.contains(&"ctx_expand".to_owned()));
 
     let composed = prompts.compose().join("\n");
     assert!(composed.contains("<memory_policy>"));
+    assert!(composed.contains("<paragraph_control>"));
     assert!(composed.contains("ctx_search"));
-    assert!(composed.contains("<project_memories>"));
-    assert!(composed.contains("Reply concisely in Chinese"));
-    assert!(!composed.contains("User prefers concise Chinese responses."));
+
+    // `<project_memories>` is injected by the ContextProjector service right
+    // after the static system prefix.
+    let projector = fiber
+        .ctx()
+        .get::<h_core::pipeline::ContextProjectorService>()
+        .expect("projector service published");
+    let projected = projector.0.project(
+        "sess-init",
+        &[
+            h_core::context::Message::System("harness".to_owned()),
+            h_core::context::Message::User("hello".into()),
+        ],
+        None,
+    );
+    assert_eq!(projected.len(), 3);
+    match &projected[1] {
+        h_core::context::Message::System(xml) => {
+            assert!(xml.contains("<project_memories>"));
+            assert!(xml.contains("Reply concisely in Chinese"));
+            assert!(!xml.contains("User prefers concise Chinese responses."));
+        }
+        other => panic!("expected <project_memories> system message, got {other:?}"),
+    }
+    match &projected[2] {
+        h_core::context::Message::User(u) => assert_eq!(u.text(), "§1§ hello"),
+        other => panic!("expected §1§ user message, got {other:?}"),
+    }
 
     kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
+    use h_core::{context::Message, pipeline::ContextProjector, tool::TypedTool};
+
+    use crate::{
+        config::MagicContextConfig,
+        session_state::SessionRuntime,
+        tools::paragraph::{
+            CtxExpandArgs, CtxExpandTool, CtxReduceArgs, CtxReduceTool, ParagraphSpec,
+            parse_paragraph_spec,
+        },
+    };
+
+    // Range parser handles strings, §-decorated tokens, and mixed lists.
+    assert_eq!(
+        parse_paragraph_spec(&ParagraphSpec::Text("1, §2§, 4-6".to_owned())).unwrap(),
+        vec![1, 2, 4, 5, 6]
+    );
+
+    let db = Db::open_in_memory().unwrap();
+    let recall = RecallEngine::new(db.clone(), MemoryConfig::default()).unwrap();
+    let runtime = Arc::new(
+        SessionRuntime::new(
+            db.clone(),
+            recall.clone(),
+            MagicContextConfig::default(),
+            "/repo/a",
+        )
+        .unwrap(),
+    );
+
+    let canonical = vec![
+        Message::System("sys".to_owned()),
+        Message::User("first question".into()),     // §1§
+        Message::Assistant("checking file".into()), // §2§
+        Message::ToolCall {
+            call_id: "c1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: r#"{"path":"a.rs"}"#.to_owned(),
+        }, // §3§
+        Message::ToolCallResult {
+            call_id: "c1".to_owned(),
+            output: "fn main() {}".to_owned(),
+            summary: None,
+        }, // §4§
+        Message::Assistant("done reading".into()),  // §5§
+    ];
+
+    let initial = runtime.project("sess-p", &canonical, None);
+    // System + 5 canonical items.
+    assert_eq!(initial.len(), 6);
+    assert!(matches!(&initial[1], Message::User(u) if u.text() == "§1§ first question"));
+    assert!(matches!(
+        &initial[4],
+        Message::ToolCallResult { output, .. } if output.starts_with("[call §3§ / result §4§]\nfn main()")
+    ));
+
+    // Reduce §4§ (only the tool result): ToolCall §3§ stays valid and §4§ becomes placeholder.
+    let gen_before = runtime.generation();
+    let reduce = CtxReduceTool::new(Arc::clone(&runtime));
+    let res = reduce
+        .call(CtxReduceArgs {
+            paragraphs: ParagraphSpec::Single(4),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.value().reduced, vec![4]);
+    assert!(runtime.generation() > gen_before);
+
+    let after_result_reduce = runtime.project("sess-p", &canonical, None);
+    assert!(matches!(
+        &after_result_reduce[3],
+        Message::ToolCall { call_id, .. } if call_id == "c1"
+    ));
+    assert!(matches!(
+        &after_result_reduce[4],
+        Message::ToolCallResult { output, .. } if output == "[§4§ reduced — use ctx_expand to restore]"
+    ));
+
+    // Reduce §2§ and §3§: §2§, §3§, and paired §4§ collapse together into one tombstone!
+    reduce
+        .call(CtxReduceArgs {
+            paragraphs: ParagraphSpec::Text("2-3".to_owned()),
+        })
+        .await
+        .unwrap();
+    let after_pair_reduce = runtime.project("sess-p", &canonical, None);
+    assert_eq!(after_pair_reduce.len(), 4); // sys, §1§, tombstone(§2-4§), §5§
+    assert!(matches!(
+        &after_pair_reduce[2],
+        Message::User(u) if u.text() == "[§2-4§ reduced — use ctx_expand to restore]"
+    ));
+    assert!(matches!(
+        &after_pair_reduce[3],
+        Message::Assistant(t) if t == "§5§ done reading"
+    ));
+
+    // ctx_expand recovers the exact original text of §2-4§ from SQLite.
+    let expand = CtxExpandTool::new(Arc::clone(&runtime));
+    let expanded = expand
+        .call(CtxExpandArgs {
+            paragraphs: ParagraphSpec::Text("2-4".to_owned()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(expanded.value().paragraphs.len(), 3);
+    assert_eq!(expanded.value().paragraphs[0].content, "checking file");
+    assert_eq!(expanded.value().paragraphs[2].content, "fn main() {}");
+    assert!(expanded.value().paragraphs[2].was_reduced);
+
+    // Simulating `--resume` with a fresh SessionRuntime on the same SQLite DB
+    // preserves existing §1..§5, keeps §2-4§ reduced, and assigns §6§ to the next message.
+    let resumed = Arc::new(
+        SessionRuntime::new(db, recall, MagicContextConfig::default(), "/repo/a").unwrap(),
+    );
+    let mut extended = canonical.clone();
+    extended.push(Message::User("follow-up after resume".into()));
+    let resumed_proj = resumed.project("sess-p", &extended, None);
+    assert!(matches!(
+        resumed_proj.last(),
+        Some(Message::User(u)) if u.text() == "§6§ follow-up after resume"
+    ));
+    assert!(resumed_proj
+        .iter()
+        .any(|m| matches!(m, Message::User(u) if u.text() == "[§2-4§ reduced — use ctx_expand to restore]")));
 }
