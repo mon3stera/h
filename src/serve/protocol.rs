@@ -11,14 +11,18 @@ use serde_json::{Value, json};
 /// mismatch.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-// Standard JSON-RPC error codes.
+// Standard JSON-RPC error codes. The full set mirrors
+// `extensions/h-vscode/src/protocol.ts`, so codes the backend does not emit
+// yet are kept as part of the wire contract.
 pub const PARSE_ERROR: i64 = -32700;
+#[allow(dead_code)]
 pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 // Application error codes.
 pub const SESSION_NOT_FOUND: i64 = -32000;
 pub const RESUME_REFUSED: i64 = -32002;
+#[allow(dead_code)]
 pub const PROFILE_ERROR: i64 = -32003;
 pub const INIT_ERROR: i64 = -32004;
 
@@ -39,6 +43,7 @@ pub struct RpcIn {
 }
 
 impl RpcIn {
+    #[cfg(test)]
     pub fn is_request(&self) -> bool {
         self.method.is_some() && self.id.is_some()
     }

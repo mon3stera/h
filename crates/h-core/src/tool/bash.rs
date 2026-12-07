@@ -1617,10 +1617,13 @@ mod tests {
             return;
         };
 
-        let directory = env::temp_dir();
+        // `$PWD` never carries a trailing slash, but `temp_dir()` does on
+        // macOS (`$TMPDIR` ends in `/`), so compare against the trimmed form.
+        let temp_dir = env::temp_dir();
+        let directory = temp_dir.to_str().unwrap().trim_end_matches('/');
         let command = format!(
             "cd {}; export H_TMUX_TEST_STATE=preserved",
-            TmuxBashTool::shell_quote(directory.to_str().unwrap())
+            TmuxBashTool::shell_quote(directory)
         );
         let session_id = spawned(tool.run_background(None, command).await.unwrap());
         assert_eq!(output(tool.wait(session_id.clone()).await.unwrap()), "");
@@ -1635,7 +1638,7 @@ mod tests {
         );
         let state = output(tool.wait(session_id).await.unwrap());
 
-        assert_eq!(state, format!("{}:preserved", directory.display()));
+        assert_eq!(state, format!("{directory}:preserved"));
     }
 
     #[tokio::test]
