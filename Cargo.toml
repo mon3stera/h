@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/h-core", "crates/h-mcp", "crates/h-memory", "crates/h-tui"]
-default-members = [".", "crates/h-core", "crates/h-mcp", "crates/h-memory", "crates/h-tui"]
+members = ["crates/h-core", "crates/h-magic-context", "crates/h-mcp", "crates/h-tui"]
+default-members = [".", "crates/h-core", "crates/h-magic-context", "crates/h-mcp", "crates/h-tui"]
 exclude = ["vendor/anthropic-rust-sdk"]
 resolver = "2"
 
@@ -17,7 +17,7 @@ clap = { version = "4.6.3", features = ["derive"] }
 h-core = { path = "crates/h-core" }
 chorda.workspace = true
 h-mcp = { path = "crates/h-mcp" }
-h-memory = { path = "crates/h-memory" }
+h-magic-context = { path = "crates/h-magic-context" }
 h-tui = { path = "crates/h-tui" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

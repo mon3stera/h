@@ -280,7 +280,7 @@ async fn build_tool_kernel(
     // whatever the earlier plugins already started.
     let mut fibers = vec![
         root.register(CoreToolsPlugin),
-        root.register(h_memory::MemoryPlugin),
+        root.register(h_magic_context::MagicContextPlugin::default()),
         root.register(h_mcp::McpPlugin),
     ];
 
