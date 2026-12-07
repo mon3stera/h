@@ -2,8 +2,7 @@
 //!
 //! [`CoreToolsPlugin`] registers the workspace tools the agent ships with —
 //! ask, read, write, edit, fetch, grep, bash — into the [`ToolSink`] service.
-//! It is the pluginized form of `Agent::with_internal_tools`; both share
-//! [`push_core_tools`], so the tool set is named in exactly one place.
+//! [`push_core_tools`] is the single place that names the built-in tool set.
 
 use crate::interaction::Bridge;
 use crate::tool::{
@@ -74,8 +73,8 @@ impl Plugin for CoreToolsPlugin {
     }
 }
 
-/// Pushes the built-in tool set into `sink`. The single place those tools are
-/// named; [`CoreToolsPlugin`] and `Agent::with_internal_tools` both use it.
+/// Pushes the built-in tool set into `sink` — the single place those tools are
+/// named. Used by [`CoreToolsPlugin`] and by test harnesses.
 pub fn push_core_tools(sink: &ToolSink, bridge: Bridge) -> anyhow::Result<()> {
     let file_buffers = FileBufferStore::default();
 

@@ -861,7 +861,9 @@ mod tests {
                 rounds: self.rounds.clone(),
             });
             agent.with_archive_dir(&self.archive_dir);
-            agent.with_internal_tools(bridge)?;
+            let sink = h_core::tool::ToolSink::new();
+            h_core::plugin::push_core_tools(&sink, bridge)?;
+            agent.adopt_tools(&sink);
 
             let session_id = agent.session_id();
             let bus_rx = agent.subscribe_view();

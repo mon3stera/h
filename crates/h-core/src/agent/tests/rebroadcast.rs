@@ -1,6 +1,13 @@
 //! Tests for replaying a conversation onto the view.
 
 use super::*;
+use crate::interaction::Bridge;
+
+fn adopt_core_tools<P: Provider>(agent: &mut Agent<P>) {
+    let sink = crate::tool::ToolSink::new();
+    crate::plugin::push_core_tools(&sink, Bridge::new().0).unwrap();
+    agent.adopt_tools(&sink);
+}
 
 fn agent_with_histories(histories: Vec<Message>) -> Agent<TestProvider> {
     let mut agent = Agent::new(TestProvider);
@@ -15,7 +22,7 @@ fn agent_with_histories(histories: Vec<Message>) -> Agent<TestProvider> {
 #[tokio::test]
 async fn a_silent_tool_call_leaves_no_empty_assistant_turn() {
     let mut agent = Agent::new(TestProvider);
-    agent.with_internal_tools(Bridge::new().0).unwrap();
+    adopt_core_tools(&mut agent);
     let mut metrics = TurnMetrics::default();
     let mut batch = ResponseBatch::default();
 
@@ -122,7 +129,7 @@ fn rebroadcast_pairs_a_tool_call_with_its_result() {
             summary: None,
         },
     ]);
-    agent.with_internal_tools(Bridge::new().0).unwrap();
+    adopt_core_tools(&mut agent);
     let mut receiver = agent.subscribe_view();
 
     agent.rebroadcast_all_view();
@@ -157,7 +164,7 @@ fn rebroadcast_reads_a_persisted_error_back_as_a_failure() {
             summary: None,
         },
     ]);
-    agent.with_internal_tools(Bridge::new().0).unwrap();
+    adopt_core_tools(&mut agent);
     let mut receiver = agent.subscribe_view();
 
     agent.rebroadcast_all_view();
@@ -185,7 +192,7 @@ fn rebroadcast_leaves_an_unanswered_tool_call_running() {
         name: "bash".to_owned(),
         arguments: json!({"action": "run_blocking", "command": "cargo test"}).to_string(),
     }]);
-    agent.with_internal_tools(Bridge::new().0).unwrap();
+    adopt_core_tools(&mut agent);
     let mut receiver = agent.subscribe_view();
 
     agent.rebroadcast_all_view();
@@ -216,7 +223,7 @@ fn a_persisted_output_that_is_not_json_replays_as_a_success() {
 #[test]
 fn internal_bash_tool_uses_bash_presenter() {
     let mut agent = Agent::new(TestProvider);
-    agent.with_internal_tools(Bridge::new().0).unwrap();
+    adopt_core_tools(&mut agent);
     let call = ToolCall::new(
         "call-1",
         "bash",

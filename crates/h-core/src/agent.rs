@@ -10,7 +10,6 @@ use crate::{
     context::{Context, DEFAULT_TOOL_SUMMARY_TURN_INTERVAL, archive_dir, built_in_workspace_info},
     event::{AgentCommand, AgentViewEvent},
     input::UserInput,
-    interaction::Bridge,
     pipeline::{AgentPostStep, AgentPreRequest, AgentToolGate},
     provider::Provider,
     skill::Registry as SkillRegistry,
@@ -174,18 +173,6 @@ where
         }
 
         count
-    }
-
-    /// Registers the built-in tools. `bridge` is handed to the tools that need
-    /// an answer from the user; tool batches are executed sequentially, so at
-    /// most one such request is outstanding at a time.
-    pub fn with_internal_tools(&mut self, bridge: Bridge) -> anyhow::Result<&mut Self> {
-        let sink = crate::tool::ToolSink::new();
-
-        crate::plugin::push_core_tools(&sink, bridge)?;
-        self.adopt_tools(&sink);
-
-        Ok(self)
     }
 
     pub fn with_harness_prompt(&mut self, executable: &Path) -> &mut Self {
