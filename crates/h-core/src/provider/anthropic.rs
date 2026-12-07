@@ -9,7 +9,7 @@ use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 
 use crate::{
     context::Message,
-    provider::{Compaction, Identity, Protocol, Provider, ProviderEventStream},
+    provider::{Compaction, Completion, Identity, Protocol, Provider, ProviderEventStream},
     tool::ToolDefinition,
 };
 
@@ -51,6 +51,22 @@ struct StoredCompaction {
 
 impl AnthropicProvider {
     pub fn from_config(config: AnthropicProviderConfig) -> anyhow::Result<Self> {
+        Self::build(
+            config,
+            vec![json!({
+                "type": "web_search_20250305",
+                "name": "web_search",
+            })],
+        )
+    }
+
+    pub(crate) fn from_config_without_builtin_tools(
+        config: AnthropicProviderConfig,
+    ) -> anyhow::Result<Self> {
+        Self::build(config, Vec::new())
+    }
+
+    fn build(config: AnthropicProviderConfig, tools: Vec<Value>) -> anyhow::Result<Self> {
         let client = Anthropic::with_options(ClientOptions {
             api_key: config.api_key.clone(),
             auth_token: config.auth_token.clone(),
@@ -58,10 +74,6 @@ impl AnthropicProvider {
             max_retries: Some(0),
             ..Default::default()
         })?;
-        let tools = vec![json!({
-            "type": "web_search_20250305",
-            "name": "web_search",
-        })];
 
         Ok(Self {
             config,
@@ -253,6 +265,64 @@ impl Provider for AnthropicProvider {
         );
 
         Ok(Some(Compaction::new(state, Some(total_tokens))))
+    }
+
+    async fn complete(
+        &self,
+        model: Option<&str>,
+        input: &[Message],
+    ) -> anyhow::Result<Option<Completion>> {
+        if input.is_empty() {
+            return Ok(None);
+        }
+
+        let target_model = model.unwrap_or_else(|| self.config.compact_model());
+        let (system, messages) = conversation(input)?;
+        let mut request =
+            MessageCreateParams::new(target_model, MAX_COMPACT_OUTPUT_TOKENS, messages);
+        request.system = (!system.is_empty()).then_some(MessageContent::Blocks(system));
+        request.thinking = Some(json!({ "type": "disabled" }));
+
+        let input_tokens =
+            self.estimate_value_with(target_model, serde_json::to_value(&request)?, input)?;
+        let response = match self.client.messages().create(request).await? {
+            MessageCreateResult::Message(message) => message,
+            MessageCreateResult::Stream(_) => {
+                anyhow::bail!("Anthropic returned a streaming completion response")
+            }
+        };
+        let text = response
+            .content
+            .iter()
+            .filter_map(|block| block.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if text.trim().is_empty() {
+            anyhow::bail!("the completion model returned no text");
+        }
+
+        let tokenizer = bpe_for_model(target_model).unwrap_or_else(|_| o200k_base_singleton());
+        let output_tokens = tokenizer.count_ordinary(&text);
+        let total_tokens = input_tokens.saturating_add(output_tokens);
+
+        Ok(Some(Completion {
+            text,
+            total_tokens: Some(total_tokens),
+        }))
+    }
+
+    fn spawn_subagent_provider(
+        &self,
+        model_override: Option<&str>,
+    ) -> anyhow::Result<Option<Box<dyn Provider>>> {
+        let mut config = self.config.clone();
+        config.model = model_override
+            .unwrap_or_else(|| self.config.compact_model())
+            .to_owned();
+        Ok(Some(Box::new(Self::from_config_without_builtin_tools(
+            config,
+        )?)))
     }
 
     async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream> {

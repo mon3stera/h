@@ -5,11 +5,15 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{Agent, NextTurn, compact::CompactOutcome};
+use super::{Agent, NextTurn};
 use crate::{
     command::Command,
     context::{Context, Message},
     event::AgentViewEvent,
+    pipeline::{
+        AgentPluginCommand, AgentSessionBound, CompactOutcome, PluginCommandInput,
+        SessionBoundEvent,
+    },
     provider::Provider,
     tool::{ToolCall, ToolCallResult},
 };
@@ -66,15 +70,18 @@ where
         let result = match command {
             Command::Clear => self.start_session().await,
             Command::Compact => match self.compact_context().await? {
-                CompactOutcome::Applied { .. } | CompactOutcome::Empty => {
+                CompactOutcome::Applied { .. }
+                | CompactOutcome::Empty
+                | CompactOutcome::Scheduled => {
                     self.refresh_token_count(None);
                     self.view_bus.broadcast(AgentViewEvent::ContextCompacted);
                     Ok(())
                 }
-                CompactOutcome::Unsupported => {
+                CompactOutcome::Unsupported | CompactOutcome::Fallback => {
                     anyhow::bail!("the current provider does not support context compaction")
                 }
             },
+            Command::Dream => self.dispatch_plugin_command(command).await,
         };
 
         match &result {
@@ -99,11 +106,40 @@ where
         result
     }
 
+    async fn dispatch_plugin_command(&self, command: Command) -> anyhow::Result<()> {
+        let handled = match &self.ctx {
+            Some(ctx) => {
+                ctx.waterfall::<AgentPluginCommand, _, _>(
+                    PluginCommandInput {
+                        session_id: self.context.id(),
+                        command,
+                    },
+                    |_| async { Ok(false) },
+                )
+                .await?
+            }
+            None => false,
+        };
+
+        if !handled {
+            anyhow::bail!("no plugin handles {}", command.label());
+        }
+
+        Ok(())
+    }
+
     async fn start_session(&mut self) -> anyhow::Result<()> {
         self.archive().await?;
         self.context.start_session();
         self.clear_authoritative();
         self.turn = NextTurn::Continue;
+
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentSessionBound(SessionBoundEvent {
+                session_id: self.context.id(),
+                resumed: false,
+            }));
+        }
 
         self.view_bus.broadcast(AgentViewEvent::SessionStarted);
         self.refresh_token_count(None);
@@ -159,6 +195,12 @@ where
         // session totals ride along in the archive, so the cache statistic
         // picks up where the session left off.
         self.clear_authoritative();
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentSessionBound(SessionBoundEvent {
+                session_id: self.context.id(),
+                resumed: true,
+            }));
+        }
         Ok(self)
     }
 

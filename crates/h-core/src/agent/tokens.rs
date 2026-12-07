@@ -14,6 +14,7 @@ use crate::{
 pub(super) struct AuthoritativeSnapshot {
     tokens: usize,
     messages: usize,
+    generation: u64,
 }
 
 impl<P> Agent<P>
@@ -39,10 +40,16 @@ where
     /// whole context is estimated locally, which is also the fallback when the
     /// tail cannot be counted.
     pub(super) fn count_context_tokens(&self) -> Option<usize> {
-        let messages = self.context.provider_messages_with_buf();
+        let messages = self.projected_messages(true);
+        let generation = self.projection_generation();
         match &self.authoritative {
-            Some(snapshot) if messages.len() >= snapshot.messages => {
+            Some(snapshot)
+                if snapshot.generation == generation && messages.len() >= snapshot.messages =>
+            {
                 let tail = &messages[snapshot.messages..];
+                if tail.is_empty() {
+                    return Some(snapshot.tokens);
+                }
                 match self.provider.estimate_output_tokens(tail) {
                     // Output estimation serializes content without tool
                     // schemas, so it measures only what the base missed.
@@ -71,8 +78,13 @@ where
     /// Records the provider's exact context size at the current projection
     /// length, so later counts measure only the messages appended after it.
     pub(super) fn set_authoritative(&mut self, tokens: usize) {
-        let messages = self.context.provider_messages().len();
-        self.authoritative = Some(AuthoritativeSnapshot { tokens, messages });
+        let messages = self.projected_messages(false).len();
+        let generation = self.projection_generation();
+        self.authoritative = Some(AuthoritativeSnapshot {
+            tokens,
+            messages,
+            generation,
+        });
 
         tracing::info!(event = "context.usage.authoritative", tokens, messages,);
     }

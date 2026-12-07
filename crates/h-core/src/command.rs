@@ -7,15 +7,18 @@ pub enum Command {
     Clear,
     #[serde(rename = "/compact")]
     Compact,
+    #[serde(rename = "/dream")]
+    Dream,
 }
 
 impl Command {
-    pub const ALL: [Self; 2] = [Self::Clear, Self::Compact];
+    pub const ALL: [Self; 3] = [Self::Clear, Self::Compact, Self::Dream];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Clear => "/clear",
             Self::Compact => "/compact",
+            Self::Dream => "/dream",
         }
     }
 
@@ -23,6 +26,7 @@ impl Command {
         match self {
             Self::Clear => "start a new session",
             Self::Compact => "compact this session",
+            Self::Dream => "verify and promote session facts",
         }
     }
 

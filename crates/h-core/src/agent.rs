@@ -5,7 +5,10 @@ use crate::{
     context::{Context, DEFAULT_TOOL_SUMMARY_TURN_INTERVAL, archive_dir},
     event::{AgentCommand, AgentViewEvent},
     input::UserInput,
-    pipeline::{AgentPostStep, AgentPreRequest, AgentToolGate},
+    pipeline::{
+        AgentPostStep, AgentPreRequest, AgentSessionBound, AgentToolGate, ContextProjectorService,
+        SessionBoundEvent,
+    },
     provider::Provider,
     tool::{DynTool, Presenter, ToolRegistry},
 };
@@ -40,9 +43,11 @@ pub struct Agent<P> {
     /// `None` keeps the loop running its built-in behaviors directly.
     ctx: Option<Ctx>,
     turn: NextTurn,
+    context_window: usize,
     auto_compact_token_limit: usize,
     compact_available: bool,
     tool_summary_turn_interval: NonZeroUsize,
+    max_requests: Option<usize>,
     archive_dir: PathBuf,
     archive_enabled: bool,
     /// The most recent provider-reported context size, when one exists. `None`
@@ -66,14 +71,28 @@ where
             provider: Arc::new(provider),
             ctx: None,
             turn: NextTurn::Continue,
+            context_window: usize::MAX,
             auto_compact_token_limit: usize::MAX,
             compact_available: true,
             tool_summary_turn_interval: NonZeroUsize::new(DEFAULT_TOOL_SUMMARY_TURN_INTERVAL)
                 .expect("the default tool summary interval is non-zero"),
+            max_requests: None,
             archive_dir: archive_dir(),
             archive_enabled: true,
             authoritative: None,
         }
+    }
+
+    pub fn with_context_window(&mut self, window: usize) -> &mut Self {
+        assert!(window > 0, "the context window must be non-zero");
+        self.context_window = window;
+        self
+    }
+
+    pub fn with_max_requests(&mut self, limit: usize) -> &mut Self {
+        assert!(limit > 0, "max_requests must be non-zero");
+        self.max_requests = Some(limit);
+        self
     }
 
     pub fn with_auto_compact_token_limit(&mut self, limit: usize) -> &mut Self {
@@ -169,12 +188,46 @@ where
         count
     }
 
+    pub(super) fn projection_generation(&self) -> u64 {
+        self.ctx
+            .as_ref()
+            .and_then(|ctx| ctx.get::<ContextProjectorService>())
+            .map_or(0, |service| service.0.generation())
+    }
+
+    pub(super) fn projected_messages(&self, include_buf: bool) -> Vec<crate::context::Message> {
+        if let Some(service) = self
+            .ctx
+            .as_ref()
+            .and_then(|ctx| ctx.get::<ContextProjectorService>())
+        {
+            let streaming_buf = include_buf
+                .then(|| self.context.buf())
+                .filter(|buf| !buf.trim().is_empty());
+            return service
+                .0
+                .project(&self.context.id(), self.context.histories(), streaming_buf);
+        }
+
+        if include_buf {
+            self.context.provider_messages_with_buf()
+        } else {
+            self.context.provider_messages()
+        }
+    }
+
     pub fn initialize(&mut self) -> anyhow::Result<()> {
         let definitions = self.tool.definitions()?;
 
         Arc::get_mut(&mut self.provider)
             .expect("the provider must be configured before the agent runs")
             .define_tools(definitions)?;
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentSessionBound(SessionBoundEvent {
+                session_id: self.context.id(),
+                resumed: false,
+            }));
+        }
         self.view_bus.broadcast(AgentViewEvent::Startup {
             model: self.provider.model().to_owned(),
             thinking_effort: self.provider.thinking_effort().map(str::to_owned),

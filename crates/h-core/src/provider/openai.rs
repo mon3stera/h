@@ -13,7 +13,7 @@ use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 use crate::{
     context::Message,
     event::ProviderSignal,
-    provider::{Compaction, Identity, Protocol, Provider, ProviderEventStream},
+    provider::{Compaction, Completion, Identity, Protocol, Provider, ProviderEventStream},
     tool::ToolDefinition,
 };
 
@@ -61,15 +61,24 @@ struct ResponseRequest {
 
 impl OpenAIProvider {
     pub fn from_config(config: OpenAIProviderConfig) -> Self {
+        Self::build(
+            config,
+            vec![async_openai::types::responses::Tool::WebSearch(
+                WebSearchTool::default(),
+            )],
+        )
+    }
+
+    pub(crate) fn from_config_without_builtin_tools(config: OpenAIProviderConfig) -> Self {
+        Self::build(config, Vec::new())
+    }
+
+    fn build(config: OpenAIProviderConfig, tools: Vec<OpenAITool>) -> Self {
         let client_config = OpenAIConfig::new()
             .with_api_base(&config.base_url)
             .with_api_key(&config.bearer_token);
 
         let client = Client::with_config(client_config);
-
-        let tools = vec![async_openai::types::responses::Tool::WebSearch(
-            WebSearchTool::default(),
-        )];
 
         Self {
             config,
@@ -195,6 +204,39 @@ impl Provider for OpenAIProvider {
         );
 
         Ok(Some(Compaction::new(state, Some(total_tokens))))
+    }
+
+    async fn complete(
+        &self,
+        model: Option<&str>,
+        messages: &[Message],
+    ) -> anyhow::Result<Option<Completion>> {
+        let input = Self::input(messages)?;
+        if input.is_empty() {
+            return Ok(None);
+        }
+        let target_model = model.unwrap_or_else(|| self.config.compact_model());
+        self.complete_with_model(target_model, input)
+            .await
+            .map(Some)
+    }
+
+    fn spawn_subagent_provider(
+        &self,
+        model_override: Option<&str>,
+    ) -> anyhow::Result<Option<Box<dyn Provider>>> {
+        let mut config = self.config.clone();
+        let target_model = model_override
+            .unwrap_or_else(|| self.config.compact_model())
+            .to_owned();
+        if !supports_prompt_cache_key(&target_model) {
+            config.prompt_cache_key = None;
+        }
+        config.model = target_model;
+
+        Ok(Some(Box::new(Self::from_config_without_builtin_tools(
+            config,
+        ))))
     }
 
     async fn stream(&self, messages: &[Message]) -> anyhow::Result<ProviderEventStream> {

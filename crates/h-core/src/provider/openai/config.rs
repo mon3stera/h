@@ -28,6 +28,7 @@ impl From<ReasoningEffort> for OpenAIReasoningEffort {
     }
 }
 
+#[derive(Clone)]
 pub struct OpenAIProviderConfig {
     pub(super) base_url: String,
     pub(super) bearer_token: String,

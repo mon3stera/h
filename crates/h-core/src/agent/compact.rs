@@ -1,23 +1,57 @@
-//! Context compaction: provider-side compaction, the automatic
-//! tool-output and provider compaction run before each request, and
-//! the preparation of the provider-facing context.
+//! Context compaction: plugin-extensible compaction via [`AgentCompact`],
+//! built-in provider-side compaction fallback, and provider context
+//! preparation.
 
 use tokio_util::sync::CancellationToken;
 
 use super::{Agent, metrics::TurnMetrics};
-use crate::{event::AgentViewEvent, provider::Provider};
-
-pub(super) enum CompactOutcome {
-    Applied { total_tokens: Option<usize> },
-    Empty,
-    Unsupported,
-}
+use crate::{
+    event::AgentViewEvent,
+    pipeline::{AgentCompact, CompactInput, CompactOutcome, CompactTrigger},
+    provider::Provider,
+};
 
 impl<P> Agent<P>
 where
     P: Provider,
 {
+    async fn dispatch_compact(
+        &self,
+        trigger: CompactTrigger,
+        context_tokens: usize,
+    ) -> anyhow::Result<CompactOutcome> {
+        let Some(ctx) = &self.ctx else {
+            return Ok(CompactOutcome::Fallback);
+        };
+
+        let input = CompactInput {
+            session_id: self.context.id(),
+            trigger,
+            context_tokens,
+            context_window: self.context_window,
+            canonical: self.context.histories().to_vec(),
+        };
+
+        ctx.waterfall::<AgentCompact, _, _>(input, |_| async { Ok(CompactOutcome::Fallback) })
+            .await
+    }
+
     pub(super) async fn compact_context(&mut self) -> anyhow::Result<CompactOutcome> {
+        let current = self.count_context_tokens().unwrap_or(0);
+        match self
+            .dispatch_compact(CompactTrigger::Manual, current)
+            .await?
+        {
+            CompactOutcome::Fallback => self.compact_context_builtin().await,
+            outcome @ CompactOutcome::Applied { .. } => {
+                self.clear_authoritative();
+                Ok(outcome)
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    async fn compact_context_builtin(&mut self) -> anyhow::Result<CompactOutcome> {
         let input = self.context.compaction_input();
         if input.is_empty() {
             return Ok(CompactOutcome::Empty);
@@ -44,6 +78,53 @@ where
         }
 
         let before = before?;
+
+        if self.ctx.is_some() {
+            match self.dispatch_compact(CompactTrigger::Auto, before).await {
+                Ok(CompactOutcome::Fallback) => {}
+                Ok(CompactOutcome::Applied { total_tokens }) => {
+                    self.clear_authoritative();
+                    metrics.add_tokens(total_tokens);
+                    let after = self.count_context_tokens();
+                    self.context.set_token_count(after);
+                    self.view_bus.broadcast(AgentViewEvent::ContextCompacted);
+
+                    tracing::info!(
+                        event = "context.auto_compact.completed",
+                        method = "plugin",
+                        before_tokens = before,
+                        after_tokens = after,
+                    );
+
+                    return after;
+                }
+                Ok(CompactOutcome::Scheduled | CompactOutcome::Empty) => {
+                    return Some(before);
+                }
+                Ok(CompactOutcome::Unsupported) => {
+                    self.compact_available = false;
+                    return Some(before);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "context.auto_compact.failed",
+                        error_class = "plugin_compact_error",
+                        error = error.to_string(),
+                        context_tokens = before,
+                    );
+                    return Some(before);
+                }
+            }
+        }
+
+        self.auto_compact_builtin(before, metrics).await
+    }
+
+    async fn auto_compact_builtin(
+        &mut self,
+        before: usize,
+        metrics: &mut TurnMetrics,
+    ) -> Option<usize> {
         if before < self.auto_compact_token_limit {
             return Some(before);
         }
@@ -70,7 +151,7 @@ where
             return Some(after_tool_compaction);
         }
 
-        match self.compact_context().await {
+        match self.compact_context_builtin().await {
             Ok(CompactOutcome::Applied { total_tokens }) => {
                 metrics.add_tokens(total_tokens);
                 let after = self.count_context_tokens();
@@ -86,7 +167,7 @@ where
 
                 after
             }
-            Ok(CompactOutcome::Empty) => {
+            Ok(CompactOutcome::Scheduled | CompactOutcome::Empty | CompactOutcome::Fallback) => {
                 tracing::info!(
                     event = "context.auto_compact.skipped",
                     reason = "empty_history",

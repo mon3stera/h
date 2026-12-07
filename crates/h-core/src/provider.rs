@@ -1,9 +1,15 @@
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 use futures::Stream;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
-use crate::{context::Message, event::ProviderSignal, tool::ToolDefinition};
+use crate::{
+    agent::Agent,
+    context::Message,
+    event::{AgentViewEvent, ProviderSignal},
+    tool::{ToolDefinition, ToolSink},
+};
 
 pub mod anthropic;
 pub mod openai;
@@ -34,6 +40,14 @@ impl Compaction {
     pub fn total_tokens(&self) -> Option<usize> {
         self.total_tokens
     }
+}
+
+/// Output of a standalone, tool-free completion request (used by plugins such
+/// as context organizers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub text: String,
+    pub total_tokens: Option<usize>,
 }
 
 /// The wire protocol a provider speaks. Mirrors the `type` tag of a profile
@@ -106,10 +120,171 @@ pub trait Provider: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Runs a standalone, tool-free text completion. `model` overrides the
+    /// provider's default compact/summary model when `Some`. `None` means this
+    /// provider does not support standalone completions.
+    async fn complete(
+        &self,
+        _model: Option<&str>,
+        _input: &[Message],
+    ) -> anyhow::Result<Option<Completion>> {
+        Ok(None)
+    }
+
+    /// Builds an isolated clone of this provider with an empty tool list for
+    /// running a background sub-agent (e.g. a verifier/dreamer), optionally
+    /// overriding the model. `None` means sub-agent spawning is unsupported.
+    fn spawn_subagent_provider(
+        &self,
+        _model_override: Option<&str>,
+    ) -> anyhow::Result<Option<Box<dyn Provider>>> {
+        Ok(None)
+    }
+
     /// Opens one in-flight provider request. The returned stream owns that
     /// request, so dropping it must release the connection and stop upstream
     /// work for providers whose protocol supports cancellation by disconnect.
     async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream>;
+}
+
+#[async_trait::async_trait]
+impl Provider for Box<dyn Provider> {
+    fn model(&self) -> &str {
+        (**self).model()
+    }
+
+    fn thinking_effort(&self) -> Option<&str> {
+        (**self).thinking_effort()
+    }
+
+    fn identity(&self) -> Option<Identity> {
+        (**self).identity()
+    }
+
+    fn define_tools(&mut self, specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
+        (**self).define_tools(specs)
+    }
+
+    fn estimate_request_tokens(&self, input: &[Message]) -> anyhow::Result<Option<usize>> {
+        (**self).estimate_request_tokens(input)
+    }
+
+    fn estimate_output_tokens(&self, output: &[Message]) -> anyhow::Result<Option<usize>> {
+        (**self).estimate_output_tokens(output)
+    }
+
+    async fn compact(&self, input: &[Message]) -> anyhow::Result<Option<Compaction>> {
+        (**self).compact(input).await
+    }
+
+    async fn complete(
+        &self,
+        model: Option<&str>,
+        input: &[Message],
+    ) -> anyhow::Result<Option<Completion>> {
+        (**self).complete(model, input).await
+    }
+
+    fn spawn_subagent_provider(
+        &self,
+        model_override: Option<&str>,
+    ) -> anyhow::Result<Option<Box<dyn Provider>>> {
+        (**self).spawn_subagent_provider(model_override)
+    }
+
+    async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+        (**self).stream(input).await
+    }
+}
+
+/// Type-erased LLM runtime exposed as a chorda service so plugins can run
+/// standalone completions (organizers) and bounded tool-using sub-agents
+/// (dreamers) without coupling to a concrete [`Provider`] type.
+#[async_trait::async_trait]
+pub trait LlmRuntime: Send + Sync + 'static {
+    async fn complete(
+        &self,
+        model: Option<&str>,
+        input: &[Message],
+    ) -> anyhow::Result<Option<Completion>>;
+
+    async fn run_subagent(
+        &self,
+        model_override: Option<&str>,
+        system_prompt: String,
+        tools: ToolSink,
+        prompt: String,
+        max_requests: usize,
+    ) -> anyhow::Result<String>;
+}
+
+/// Chorda service wrapper around [`LlmRuntime`].
+#[derive(Clone)]
+pub struct LlmService(pub Arc<dyn LlmRuntime>);
+
+/// Adapts any [`Provider`] into an [`LlmRuntime`].
+pub struct ProviderLlmRuntime<P> {
+    provider: Arc<P>,
+}
+
+impl<P: Provider> ProviderLlmRuntime<P> {
+    pub fn new(provider: P) -> Self {
+        Self {
+            provider: Arc::new(provider),
+        }
+    }
+
+    pub fn from_arc(provider: Arc<P>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait::async_trait]
+impl<P: Provider> LlmRuntime for ProviderLlmRuntime<P> {
+    async fn complete(
+        &self,
+        model: Option<&str>,
+        input: &[Message],
+    ) -> anyhow::Result<Option<Completion>> {
+        self.provider.complete(model, input).await
+    }
+
+    async fn run_subagent(
+        &self,
+        model_override: Option<&str>,
+        system_prompt: String,
+        tools: ToolSink,
+        prompt: String,
+        max_requests: usize,
+    ) -> anyhow::Result<String> {
+        let Some(sub_provider) = self.provider.spawn_subagent_provider(model_override)? else {
+            anyhow::bail!("the current provider does not support spawning sub-agents");
+        };
+
+        let mut agent = Agent::new(sub_provider);
+        agent
+            .with_archiving(false)
+            .with_max_requests(max_requests)
+            .with_system_prompt(system_prompt);
+        agent.adopt_tools(&tools);
+
+        let mut events = agent.subscribe_view();
+        agent.initialize()?;
+        agent
+            .continue_turn(prompt, CancellationToken::new())
+            .await?;
+
+        let (mut current, mut final_text) = (String::new(), String::new());
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AgentViewEvent::TextDelta(delta) => current.push_str(&delta),
+                AgentViewEvent::Completed => final_text = std::mem::take(&mut current),
+                _ => {}
+            }
+        }
+
+        Ok(final_text)
+    }
 }
 
 #[cfg(test)]

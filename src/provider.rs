@@ -1,8 +1,8 @@
 use h_core::{
     context::Message,
     provider::{
-        Compaction, Identity, Provider, ProviderEventStream, anthropic::AnthropicProvider,
-        openai::OpenAIProvider,
+        Compaction, Completion, Identity, Provider, ProviderEventStream,
+        anthropic::AnthropicProvider, openai::OpenAIProvider,
     },
     tool::ToolDefinition,
 };
@@ -60,6 +60,27 @@ impl Provider for Client {
         match self {
             Self::OpenAI(provider) => provider.compact(input).await,
             Self::Anthropic(provider) => provider.compact(input).await,
+        }
+    }
+
+    async fn complete(
+        &self,
+        model: Option<&str>,
+        input: &[Message],
+    ) -> anyhow::Result<Option<Completion>> {
+        match self {
+            Self::OpenAI(provider) => provider.complete(model, input).await,
+            Self::Anthropic(provider) => provider.complete(model, input).await,
+        }
+    }
+
+    fn spawn_subagent_provider(
+        &self,
+        model_override: Option<&str>,
+    ) -> anyhow::Result<Option<Box<dyn Provider>>> {
+        match self {
+            Self::OpenAI(provider) => provider.spawn_subagent_provider(model_override),
+            Self::Anthropic(provider) => provider.spawn_subagent_provider(model_override),
         }
     }
 

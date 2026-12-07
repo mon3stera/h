@@ -32,6 +32,7 @@ pub(super) fn thinking(effort: ReasoningEffort) -> Value {
     })
 }
 
+#[derive(Clone)]
 pub struct AnthropicProviderConfig {
     pub(super) base_url: String,
     pub(super) api_key: Option<String>,

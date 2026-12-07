@@ -24,6 +24,7 @@ use crate::{
     agent::Agent,
     bus::EventBus,
     event::{AgentCommand, AgentViewEvent},
+    pipeline::{AgentSessionClosed, SessionClosedEvent},
     provider::Provider,
     tool::ToolSink,
 };
@@ -138,6 +139,7 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         agent
             .with_view_bus(Arc::clone(&view_bus))
             .with_kernel_ctx(ctx.clone())
+            .with_context_window(self.params.context_window)
             .with_auto_compact_token_limit(self.params.auto_compact_token_limit)
             .with_tool_summary_turn_interval(self.params.tool_summary_turn_interval)
             .with_archiving(self.params.archive);
@@ -167,6 +169,7 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         let params = self.params.clone();
         let commands = commands.0.clone();
         let start = start.0.clone();
+        let loop_ctx = ctx.clone();
 
         ctx.spawn(async move {
             let Some(start) = start.lock().await.take() else {
@@ -195,6 +198,10 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
             }
 
             agent.run(command_rx).await;
+
+            loop_ctx.emit(&AgentSessionClosed(SessionClosedEvent {
+                session_id: agent.session_id(),
+            }));
 
             let archived = if params.archive {
                 let result = agent.archive().await;

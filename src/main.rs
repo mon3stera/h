@@ -15,6 +15,7 @@ use h_core::{
         WorkspacePlugin,
     },
     provider::{
+        LlmService, ProviderLlmRuntime,
         anthropic::{AnthropicProvider, AnthropicProviderConfig},
         openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
     },
@@ -163,6 +164,7 @@ async fn run_prompt(
 /// any kernel exists.
 struct SelectedProfile {
     provider: provider::Client,
+    llm_service: LlmService,
     context_window: usize,
     auto_compact_token_limit: usize,
     tool_summary_turn_interval: std::num::NonZeroUsize,
@@ -173,7 +175,7 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
     let mut config = Config::load().await?;
     config.select(profile)?;
 
-    let (provider, provider_name) = match config.profile() {
+    let (provider, llm_service, provider_name) = match config.profile() {
         ProfileConfig::OpenAI(openai) => {
             let mut openai_config = OpenAIProviderConfig::new(
                 openai.base_url(),
@@ -188,8 +190,11 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
                 openai_config = openai_config.with_compact_model(compact_model);
             }
 
+            let runtime_provider =
+                provider::Client::OpenAI(OpenAIProvider::from_config(openai_config.clone()));
             (
                 provider::Client::OpenAI(OpenAIProvider::from_config(openai_config)),
+                LlmService(Arc::new(ProviderLlmRuntime::new(runtime_provider))),
                 openai.name().to_owned(),
             )
         }
@@ -205,8 +210,12 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
                 anthropic_config = anthropic_config.with_compact_model(compact_model);
             }
 
+            let runtime_provider = provider::Client::Anthropic(AnthropicProvider::from_config(
+                anthropic_config.clone(),
+            )?);
             (
                 provider::Client::Anthropic(AnthropicProvider::from_config(anthropic_config)?),
+                LlmService(Arc::new(ProviderLlmRuntime::new(runtime_provider))),
                 anthropic.name().to_owned(),
             )
         }
@@ -214,6 +223,7 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
 
     let selected = SelectedProfile {
         provider,
+        llm_service,
         context_window: config.context_window(),
         auto_compact_token_limit: config.auto_compact_token_limit(),
         tool_summary_turn_interval: config.tool_summary_turn_interval(),
@@ -251,6 +261,7 @@ struct ToolKernel {
 async fn build_tool_kernel(
     bridge: Bridge,
     mcp_config: h_mcp::Config,
+    llm_service: LlmService,
     default_prompts: bool,
 ) -> anyhow::Result<ToolKernel> {
     let kernel = Kernel::new();
@@ -262,6 +273,7 @@ async fn build_tool_kernel(
     root.provide(Arc::new(prompts.clone())).await;
     root.provide(Arc::new(bridge)).await;
     root.provide(Arc::new(mcp_config)).await;
+    root.provide(Arc::new(llm_service)).await;
 
     // Tool and prompt plugins contribute into their sinks; the MCP plugin also
     // starts its servers. A failing plugin fails its fiber; disposal closes
@@ -353,6 +365,7 @@ pub(crate) async fn build_session(
 
     let SelectedProfile {
         provider,
+        llm_service,
         context_window,
         auto_compact_token_limit,
         tool_summary_turn_interval,
@@ -361,7 +374,7 @@ pub(crate) async fn build_session(
 
     let default_prompts = id.is_none() && matches!(bootstrap, Bootstrap::Default);
     let ToolKernel { kernel, prompts } =
-        build_tool_kernel(bridge, mcp_config, default_prompts).await?;
+        build_tool_kernel(bridge, mcp_config, llm_service, default_prompts).await?;
 
     let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
     let (start_tx, start_rx) = oneshot::channel();

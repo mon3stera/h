@@ -102,6 +102,7 @@ impl App {
             match command {
                 Command::Clear => "starting session...",
                 Command::Compact => "compacting...",
+                Command::Dream => "dreaming...",
             },
         );
 

@@ -177,6 +177,11 @@ impl Context {
         &self.histories
     }
 
+    /// Unflushed assistant text buffered during the current stream.
+    pub fn buf(&self) -> &str {
+        &self.buf
+    }
+
     pub fn token_count(&self) -> Option<usize> {
         self.token_count
     }

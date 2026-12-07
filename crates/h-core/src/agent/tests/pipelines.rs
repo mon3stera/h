@@ -204,3 +204,137 @@ async fn post_step_reports_reach_observers() {
 
     kernel.dispose().await;
 }
+
+#[tokio::test]
+async fn context_projector_rewrites_messages_and_invalidates_authoritative_on_bump() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::pipeline::{ContextProjector, ContextProjectorService};
+
+    struct TagProjector {
+        version: AtomicU64,
+    }
+
+    impl ContextProjector for TagProjector {
+        fn project(
+            &self,
+            _session_id: &str,
+            canonical: &[Message],
+            _streaming_buf: Option<&str>,
+        ) -> Vec<Message> {
+            canonical
+                .iter()
+                .map(|m| match m {
+                    Message::User(input) => Message::User(format!("§1§ {}", input.text()).into()),
+                    other => other.clone(),
+                })
+                .collect()
+        }
+
+        fn generation(&self) -> u64 {
+            self.version.load(Ordering::SeqCst)
+        }
+    }
+
+    let projector = Arc::new(TagProjector {
+        version: AtomicU64::new(1),
+    });
+
+    let kernel = chorda::Kernel::new();
+    let ctx = kernel.root_ctx();
+    ctx.provide(Arc::new(ContextProjectorService(projector.clone())))
+        .await;
+
+    let mut agent = Agent::new(TestProvider);
+    agent.with_kernel_ctx(ctx);
+    agent
+        .context
+        .histories_mut()
+        .push(Message::User("hi".into()));
+
+    let projected = agent.projected_messages(false);
+    assert!(matches!(
+        projected.first(),
+        Some(Message::User(u)) if u.text() == "§1§ hi"
+    ));
+
+    // Anchor authoritative tokens at generation 1, then bump generation.
+    agent.set_authoritative(9999);
+    assert_eq!(agent.count_context_tokens(), Some(9999));
+
+    projector.version.store(2, Ordering::SeqCst);
+    // TestProvider estimates 1 token per message, proving the stale
+    // authoritative snapshot (9999) was invalidated.
+    assert_eq!(agent.count_context_tokens(), Some(1));
+
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn compact_pipeline_middleware_intercepts_manual_compact() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::pipeline::{AgentCompact, CompactOutcome, CompactTrigger};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let kernel = chorda::Kernel::new();
+    let ctx = kernel.root_ctx();
+
+    let hits_clone = hits.clone();
+    ctx.middleware::<AgentCompact, _, _>(move |input, _next| {
+        let hits = hits_clone.clone();
+        async move {
+            assert_eq!(input.trigger, CompactTrigger::Manual);
+            hits.fetch_add(1, Ordering::SeqCst);
+            Ok(CompactOutcome::Applied {
+                total_tokens: Some(42),
+            })
+        }
+    });
+
+    let mut agent = Agent::new(TestProvider);
+    agent.with_kernel_ctx(ctx);
+
+    let outcome = agent.compact_context().await.unwrap();
+    assert_eq!(
+        outcome,
+        CompactOutcome::Applied {
+            total_tokens: Some(42)
+        }
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn plugin_command_middleware_handles_dream_command() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{command::Command, pipeline::AgentPluginCommand};
+
+    let handled = Arc::new(AtomicBool::new(false));
+    let kernel = chorda::Kernel::new();
+    let ctx = kernel.root_ctx();
+
+    let handled_clone = handled.clone();
+    ctx.middleware::<AgentPluginCommand, _, _>(move |input, next| {
+        let handled = handled_clone.clone();
+        async move {
+            if input.command == Command::Dream {
+                handled.store(true, Ordering::SeqCst);
+                Ok(true)
+            } else {
+                next.run(input).await
+            }
+        }
+    });
+
+    let mut agent = Agent::new(TestProvider);
+    agent.with_kernel_ctx(ctx);
+
+    agent.run_command(Command::Dream).await.unwrap();
+    assert!(handled.load(Ordering::SeqCst));
+
+    kernel.dispose().await;
+}

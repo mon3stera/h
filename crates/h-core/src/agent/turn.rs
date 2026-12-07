@@ -16,7 +16,9 @@ use crate::{
     context::{Message, SearchStatus},
     event::{AgentViewEvent, CompletedReason, ProviderSignal},
     input::UserInput,
-    pipeline::StepReport,
+    pipeline::{
+        AgentTurnFinished, AgentTurnStarted, StepReport, TurnFinishedEvent, TurnLifecycleEvent,
+    },
     provider::Provider,
     tool::{ToolCall, ToolCallResult},
 };
@@ -296,6 +298,11 @@ where
         let span = tracing::info_span!("agent.turn", turn_id = %turn_id);
 
         self.view_bus.broadcast(AgentViewEvent::TurnStart);
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentTurnStarted(TurnLifecycleEvent {
+                session_id: self.context.id(),
+            }));
+        }
 
         let result = async {
             tracing::info!(event = "agent.turn.started");
@@ -337,6 +344,14 @@ where
             Err(error) => (false, Some(error.to_string())),
         };
 
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentTurnFinished(TurnFinishedEvent {
+                session_id: self.context.id(),
+                completed,
+                error: error.clone(),
+            }));
+        }
+
         self.view_bus
             .broadcast(AgentViewEvent::TurnFinished { completed, error });
 
@@ -353,6 +368,16 @@ where
 
         loop {
             if matches!(self.turn, NextTurn::Stop) {
+                return Ok(metrics);
+            }
+            if self
+                .max_requests
+                .is_some_and(|limit| metrics.provider_requests >= limit)
+            {
+                tracing::info!(
+                    event = "agent.turn.max_requests_reached",
+                    provider_request_count = metrics.provider_requests,
+                );
                 return Ok(metrics);
             }
 

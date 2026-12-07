@@ -156,6 +156,7 @@ mod tests {
             [
                 "❯ /clear    start a new session",
                 "  /compact  compact this session",
+                "  /dream    verify and promote session facts",
             ]
         );
     }

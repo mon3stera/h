@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::OpenAIProvider;
-use crate::{context::Message, provider::Compaction};
+use crate::{
+    context::Message,
+    provider::{Compaction, Completion},
+};
 
 pub(super) const COMPACT_PROMPT: &str = "Create a concise continuation state from the conversation. \
 Preserve the current user request verbatim, decisions, constraints, exact file paths, code changes, \
@@ -120,5 +123,40 @@ impl OpenAIProvider {
         );
 
         Ok(Compaction::new(state, Some(total_tokens)))
+    }
+
+    pub(super) async fn complete_with_model(
+        &self,
+        model: &str,
+        input: Vec<Value>,
+    ) -> anyhow::Result<Completion> {
+        let input_tokens = self.estimate_values_with(model, &input)?;
+        let request = SummaryRequest {
+            model: model.to_owned(),
+            input,
+            stream: false,
+        };
+        let response: CompactResponse = self.client.responses().create_byot(request).await?;
+        let output_tokens = self.estimate_values_with(model, &response.output)?;
+        let text = response
+            .output
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<OutputItem>(item).ok())
+            .filter_map(|item| match Message::try_from(item) {
+                Ok(Message::Assistant(text)) => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if text.trim().is_empty() {
+            anyhow::bail!("the completion model returned no text");
+        }
+
+        let total_tokens = input_tokens.saturating_add(output_tokens);
+        Ok(Completion {
+            text,
+            total_tokens: Some(total_tokens),
+        })
     }
 }
