@@ -1,18 +1,12 @@
-use std::{
-    collections::VecDeque,
-    num::NonZeroUsize,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::VecDeque, num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 use crate::{
     bus::EventBus,
-    context::{Context, DEFAULT_TOOL_SUMMARY_TURN_INTERVAL, archive_dir, built_in_workspace_info},
+    context::{Context, DEFAULT_TOOL_SUMMARY_TURN_INTERVAL, archive_dir},
     event::{AgentCommand, AgentViewEvent},
     input::UserInput,
     pipeline::{AgentPostStep, AgentPreRequest, AgentToolGate},
     provider::Provider,
-    skill::Registry as SkillRegistry,
     tool::{DynTool, Presenter, ToolRegistry},
 };
 use chorda::Ctx;
@@ -173,32 +167,6 @@ where
         }
 
         count
-    }
-
-    pub fn with_harness_prompt(&mut self, executable: &Path) -> &mut Self {
-        self.context.inject_harness_prompt(executable);
-        self
-    }
-
-    pub async fn with_global_prompts(&mut self) -> anyhow::Result<&mut Self> {
-        self.context.inject_global_prompts().await?;
-        Ok(self)
-    }
-
-    pub async fn with_skills(&mut self) -> anyhow::Result<&mut Self> {
-        let registry = SkillRegistry::discover().await?;
-
-        if let Some(prompt) = registry.prompt() {
-            self.context.inject_skill_catalog(prompt);
-        }
-
-        Ok(self)
-    }
-
-    pub async fn with_workspace_info(&mut self) -> anyhow::Result<&mut Self> {
-        let info = built_in_workspace_info();
-        self.context.inject_workspace_info(info).await?;
-        Ok(self)
     }
 
     pub fn initialize(&mut self) -> anyhow::Result<()> {

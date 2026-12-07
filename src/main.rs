@@ -10,7 +10,10 @@ use h_core::{
     loop_plugin::{
         AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
     },
-    plugin::PromptSink,
+    plugin::{
+        CoreToolsPlugin, HarnessPromptPlugin, InstructionsPlugin, PromptSink, SkillsPlugin,
+        WorkspacePlugin,
+    },
     provider::{
         anthropic::{AnthropicProvider, AnthropicProviderConfig},
         openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
@@ -241,13 +244,14 @@ struct ToolKernel {
     prompts: PromptSink,
 }
 
-/// One kernel with the tool plugins running: the sinks, bridge, and MCP
-/// configuration provided, core/memory/MCP plugins ready. Tools land in the
-/// [`ToolSink`], plugin prompt fragments in the [`PromptSink`]; the session
-/// bootstrap composes the latter into the agent's system prompt.
+/// One kernel with the session plugins running: the sinks, bridge, and MCP
+/// configuration provided, core/memory/MCP plugins ready, and — when
+/// `default_prompts` is true — the built-in startup prompt plugins ready too.
+/// Tools land in the [`ToolSink`], prompt fragments in the [`PromptSink`].
 async fn build_tool_kernel(
     bridge: Bridge,
     mcp_config: h_mcp::Config,
+    default_prompts: bool,
 ) -> anyhow::Result<ToolKernel> {
     let kernel = Kernel::new();
     let root = kernel.root_ctx();
@@ -259,16 +263,31 @@ async fn build_tool_kernel(
     root.provide(Arc::new(bridge)).await;
     root.provide(Arc::new(mcp_config)).await;
 
-    // Tool plugins contribute into the sink; the MCP plugin also starts its
-    // servers. A failing plugin fails its fiber; disposal closes whatever
-    // the earlier plugins already started.
-    let (core, memory_plugin, mcp) = (
-        root.register(h_core::plugin::CoreToolsPlugin),
+    // Tool and prompt plugins contribute into their sinks; the MCP plugin also
+    // starts its servers. A failing plugin fails its fiber; disposal closes
+    // whatever the earlier plugins already started.
+    let mut fibers = vec![
+        root.register(CoreToolsPlugin),
         root.register(h_memory::MemoryPlugin),
         root.register(h_mcp::McpPlugin),
-    );
+    ];
 
-    for fiber in [&core, &memory_plugin, &mcp] {
+    if default_prompts {
+        let harness = match HarnessPromptPlugin::current_exe() {
+            Ok(plugin) => plugin,
+            Err(error) => {
+                kernel.dispose().await;
+                return Err(error);
+            }
+        };
+
+        fibers.push(root.register(harness));
+        fibers.push(root.register(InstructionsPlugin));
+        fibers.push(root.register(SkillsPlugin));
+        fibers.push(root.register(WorkspacePlugin));
+    }
+
+    for fiber in &fibers {
         if let Err(error) = fiber.wait_ready().await {
             kernel.dispose().await;
             return Err(error);
@@ -340,7 +359,9 @@ pub(crate) async fn build_session(
         mcp_config,
     } = select_profile(profile).await?;
 
-    let ToolKernel { kernel, prompts } = build_tool_kernel(bridge, mcp_config).await?;
+    let default_prompts = id.is_none() && matches!(bootstrap, Bootstrap::Default);
+    let ToolKernel { kernel, prompts } =
+        build_tool_kernel(bridge, mcp_config, default_prompts).await?;
 
     let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
     let (start_tx, start_rx) = oneshot::channel();
@@ -489,24 +510,13 @@ async fn bootstrap_agent(
             anyhow::bail!("an instruction bootstrap cannot resume an archived session")
         }
         (None, Bootstrap::Default) => {
-            let executable = std::env::current_exe()?;
-
-            agent
-                .with_harness_prompt(&executable)
-                .with_global_prompts()
-                .await?
-                .with_skills()
-                .await?;
-
-            // Plugin-contributed fragments (memory content today), composed
-            // into one system message in contribution order.
-            let fragments = prompts.take();
-
-            if !fragments.is_empty() {
-                agent.with_system_prompt(fragments.join("\n\n"));
+            // Every default prompt source (harness, instructions, skills,
+            // memory/plugins, workspace) contributed to the PromptSink in its
+            // canonical slot; compose emits them in deterministic cache-safe
+            // order.
+            for message in prompts.compose() {
+                agent.with_system_prompt(message);
             }
-
-            agent.with_workspace_info().await?;
         }
         (None, Bootstrap::Instruction(instruction)) => {
             agent.with_system_prompt(instruction);

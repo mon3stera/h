@@ -31,6 +31,10 @@ impl Plugin for MemoryPlugin {
         ]
     }
 
+    fn provides(&self) -> Vec<ServiceKey> {
+        vec![ServiceKey::of::<Store>()]
+    }
+
     async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
         let (Some(sink), Some(prompts)) = (ctx.get::<ToolSink>(), ctx.get::<PromptSink>()) else {
             anyhow::bail!("memory needs the tool sink and prompt sink services");

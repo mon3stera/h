@@ -101,36 +101,13 @@ impl Context {
     }
 
     pub fn inject_harness_prompt(&mut self, executable: &Path) -> &mut Self {
-        self.inject_system_prompt(harness_prompt(executable, CommandAvailability::detect()))
+        self.inject_system_prompt(render_harness_prompt(executable))
     }
 
     pub async fn inject_global_prompts(&mut self) -> anyhow::Result<&mut Self> {
-        let mut prompts = Vec::new();
-        let mut total_bytes = 0_usize;
-
-        for f in extra_prompt_paths() {
-            let mut file = match File::open(f).await {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(anyhow::Error::from(e)),
-            };
-
-            let mut content = String::new();
-
-            file.read_to_string(&mut content).await?;
-            total_bytes += content.len();
-
-            prompts.push(content);
+        if let Some(prompt) = load_global_prompts().await? {
+            self.histories_mut().push(Message::System(prompt));
         }
-
-        tracing::info!(
-            event = "context.global_prompts.loaded",
-            prompt_source_count = prompts.len(),
-            total_bytes
-        );
-
-        self.histories_mut()
-            .push(Message::System(prompts.join("\n")));
         Ok(self)
     }
 
@@ -142,25 +119,7 @@ impl Context {
         &mut self,
         info: impl AsRef<[Box<dyn WorkspaceInfo>]>,
     ) -> anyhow::Result<&mut Self> {
-        let info = info.as_ref();
-
-        let mut prompts = Vec::new();
-
-        for i in info {
-            match i.prompt().await {
-                Ok(prompt) => prompts.push(prompt),
-                Err(e) => prompts.push(format!("{}: {e}", i.info_category())),
-            }
-        }
-
-        let prompt = prompts.join("\n\n");
-
-        tracing::info!(
-            event = "context.workspace_info.loaded",
-            prompt_source_count = prompts.len(),
-            total_bytes = prompt.len()
-        );
-
+        let prompt = render_workspace_info(info).await;
         self.histories_mut().push(Message::System(prompt));
         Ok(self)
     }
@@ -435,6 +394,65 @@ impl Context {
     pub(crate) fn set_identity(&mut self, identity: Option<Identity>) {
         self.identity = identity;
     }
+}
+
+pub(crate) fn render_harness_prompt(executable: &Path) -> String {
+    harness_prompt(executable, CommandAvailability::detect())
+}
+
+pub(crate) async fn load_global_prompts() -> anyhow::Result<Option<String>> {
+    let mut prompts = Vec::new();
+    let mut total_bytes = 0_usize;
+
+    for f in extra_prompt_paths() {
+        let mut file = match File::open(f).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(anyhow::Error::from(e)),
+        };
+
+        let mut content = String::new();
+
+        file.read_to_string(&mut content).await?;
+        total_bytes += content.len();
+
+        prompts.push(content);
+    }
+
+    tracing::info!(
+        event = "context.global_prompts.loaded",
+        prompt_source_count = prompts.len(),
+        total_bytes
+    );
+
+    let joined = prompts.join("\n");
+    if joined.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(joined))
+    }
+}
+
+pub(crate) async fn render_workspace_info(info: impl AsRef<[Box<dyn WorkspaceInfo>]>) -> String {
+    let info = info.as_ref();
+    let mut prompts = Vec::new();
+
+    for i in info {
+        match i.prompt().await {
+            Ok(prompt) => prompts.push(prompt),
+            Err(e) => prompts.push(format!("{}: {e}", i.info_category())),
+        }
+    }
+
+    let prompt = prompts.join("\n\n");
+
+    tracing::info!(
+        event = "context.workspace_info.loaded",
+        prompt_source_count = prompts.len(),
+        total_bytes = prompt.len()
+    );
+
+    prompt
 }
 
 fn extra_prompt_paths() -> Vec<PathBuf> {
