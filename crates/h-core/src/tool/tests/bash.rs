@@ -1,0 +1,335 @@
+//! Tests for bash argument parsing and the bash presenter.
+
+use serde_json::json;
+
+use super::*;
+
+#[test]
+fn bash_arguments_deserialize_by_action() {
+    let run_blocking: BashToolArgs = serde_json::from_value(json!({
+        "action": "run_blocking",
+        "command": "cargo test"
+    }))
+    .unwrap();
+    assert!(matches!(
+        run_blocking,
+        BashToolArgs::RunBlocking {
+            command,
+            brief: None,
+        } if command == "cargo test"
+    ));
+
+    let run_background: BashToolArgs = serde_json::from_value(json!({
+        "action": "run_background",
+        "command": "cargo watch"
+    }))
+    .unwrap();
+    assert!(matches!(
+        run_background,
+        BashToolArgs::RunBackground {
+            command,
+            session_id: None,
+        } if command == "cargo watch"
+    ));
+
+    let send: BashToolArgs = serde_json::from_value(json!({
+        "action": "send",
+        "command": null,
+        "session_id": "session-1",
+        "input": "yes\n"
+    }))
+    .unwrap();
+    assert!(matches!(
+        send,
+        BashToolArgs::Send { session_id, input }
+            if session_id == "session-1" && input == "yes\n"
+    ));
+}
+
+#[test]
+fn bash_arguments_reject_missing_action_specific_fields() {
+    for arguments in [
+        json!({"action": "run_blocking"}),
+        json!({"action": "send", "session_id": "session-1"}),
+        json!({"action": "wait"}),
+    ] {
+        assert!(serde_json::from_value::<BashToolArgs>(arguments).is_err());
+    }
+}
+
+#[test]
+fn bash_presenter_presents_running_command() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_blocking",
+            "command": "printf 'one\ntwo'",
+        }),
+    );
+
+    let presentation = BashPresenter.running(&call);
+
+    assert!(matches!(presentation.status, ToolCallStatus::Running));
+    assert_eq!(presentation.name, "Bash");
+    assert_eq!(presentation.label, "built-in");
+    assert_eq!(presentation.target.as_deref(), Some("printf 'one\\ntwo'"));
+    assert!(presentation.blocks.is_empty());
+}
+
+#[test]
+fn bash_presenter_renders_combined_blocking_output() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_blocking",
+            "command": "cargo test",
+        }),
+    );
+    let result = ToolCallResult::success(
+        call.id.clone(),
+        serde_json::to_value(BashToolOutput::RanBlocking {
+            output: "\u{1b}[32mok\u{1b}[0m\nwarning\n".to_owned(),
+            exit_code: Some(0),
+            signal: None,
+        })
+        .unwrap(),
+    );
+
+    let presentation = BashPresenter.completed(&call, &result);
+
+    assert!(matches!(presentation.status, ToolCallStatus::Succeeded));
+    assert!(matches!(
+        &presentation.blocks[..],
+        [
+            DisplayBlock::Summary(summary),
+            DisplayBlock::CodeBlock {
+                language: Some(language),
+                content: output,
+                truncated_lines: 2,
+                show_line_numbers: false,
+                start_line_number: 1,
+            },
+        ] if summary == "Command completed"
+            && language == "console"
+            && output == "ok\nwarning"
+    ));
+}
+
+#[test]
+fn bash_presenter_keeps_two_head_and_tail_lines() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_blocking",
+            "command": "printf output",
+        }),
+    );
+    let result = ToolCallResult::success(
+        call.id.clone(),
+        serde_json::to_value(BashToolOutput::RanBlocking {
+            output: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n".to_owned(),
+            exit_code: Some(0),
+            signal: None,
+        })
+        .unwrap(),
+    );
+
+    let presentation = BashPresenter.completed(&call, &result);
+
+    assert!(matches!(
+        &presentation.blocks[1],
+        DisplayBlock::CodeBlock {
+            content,
+            truncated_lines: 5,
+            ..
+        } if content == "line 1\nline 2\n... +2 lines\nline 5\nline 6"
+    ));
+}
+
+#[test]
+fn bash_presenter_keeps_four_lines_without_an_omission_marker() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_blocking",
+            "command": "printf output",
+        }),
+    );
+    let result = ToolCallResult::success(
+        call.id.clone(),
+        serde_json::to_value(BashToolOutput::RanBlocking {
+            output: "one\ntwo\nthree\nfour\n".to_owned(),
+            exit_code: Some(0),
+            signal: None,
+        })
+        .unwrap(),
+    );
+
+    let presentation = BashPresenter.completed(&call, &result);
+
+    assert!(matches!(
+        &presentation.blocks[1],
+        DisplayBlock::CodeBlock {
+            content,
+            truncated_lines: 4,
+            ..
+        } if content == "one\ntwo\nthree\nfour"
+    ));
+}
+
+#[test]
+fn bash_presenter_surfaces_a_terminating_signal_without_output() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_blocking",
+            "command": "kill -TERM $$",
+        }),
+    );
+    let result = ToolCallResult::success(
+        call.id.clone(),
+        serde_json::to_value(BashToolOutput::RanBlocking {
+            output: String::new(),
+            exit_code: None,
+            signal: Some(15),
+        })
+        .unwrap(),
+    );
+
+    let presentation = BashPresenter.completed(&call, &result);
+
+    assert!(matches!(presentation.status, ToolCallStatus::Succeeded));
+    assert!(matches!(
+        &presentation.blocks[..],
+        [
+            DisplayBlock::Summary(summary),
+            DisplayBlock::KeyValue { entries },
+        ] if summary == "Command completed with no output"
+            && entries.len() == 1
+            && entries[0].key == "signal"
+            && entries[0].value == "15"
+    ));
+}
+
+#[test]
+fn bash_presenter_surfaces_background_session_id() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_background",
+            "command": "cargo watch",
+        }),
+    );
+    let result = ToolCallResult::success(
+        call.id.clone(),
+        serde_json::to_value(BashToolOutput::Spawned {
+            session_id: "session-1".to_owned(),
+        })
+        .unwrap(),
+    );
+
+    let presentation = BashPresenter.completed(&call, &result);
+
+    assert!(matches!(presentation.status, ToolCallStatus::Succeeded));
+    assert!(matches!(
+        &presentation.blocks[..],
+        [
+            DisplayBlock::Summary(summary),
+            DisplayBlock::KeyValue { entries },
+        ] if summary == "Started background session"
+            && entries.len() == 1
+            && entries[0].key == "session_id"
+            && entries[0].value == "session-1"
+    ));
+}
+
+#[test]
+fn bash_presenter_does_not_echo_sent_input() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "send",
+            "session_id": "session-1",
+            "input": "super-secret-password\n",
+        }),
+    );
+
+    let presentation = BashPresenter.running(&call);
+
+    assert_eq!(presentation.target.as_deref(), Some("session-1"));
+    assert!(matches!(
+        &presentation.blocks[..],
+        [DisplayBlock::Summary(summary)] if summary == "Sending input"
+    ));
+    assert!(!format!("{:?}", presentation.blocks).contains("super-secret-password"));
+}
+
+#[test]
+fn bash_presenter_marks_session_state_errors_as_failed() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "view",
+            "session_id": "session-1",
+        }),
+    );
+
+    for (output, expected) in [
+        (
+            BashToolOutput::NoBusyCommand,
+            "No command is running in this session",
+        ),
+        (BashToolOutput::SessionBusy, "Session is busy"),
+        (BashToolOutput::SessionNotExist, "Session does not exist"),
+    ] {
+        let result =
+            ToolCallResult::success(call.id.clone(), serde_json::to_value(output).unwrap());
+
+        let presentation = BashPresenter.completed(&call, &result);
+
+        assert!(matches!(
+            presentation.status,
+            ToolCallStatus::Failed { ref message } if message == expected
+        ));
+        assert!(matches!(
+            &presentation.blocks[..],
+            [DisplayBlock::Summary(summary)] if summary == expected
+        ));
+    }
+}
+
+#[test]
+fn bash_presenter_presents_waited_session_output() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "wait",
+            "session_id": "session-1",
+        }),
+    );
+    let result = ToolCallResult::success(
+        call.id.clone(),
+        serde_json::to_value(BashToolOutput::Output {
+            output: "\u{1b}[32mdone\u{1b}[0m\r\n".to_owned(),
+            path: None,
+        })
+        .unwrap(),
+    );
+
+    let presentation = BashPresenter.completed(&call, &result);
+
+    assert!(matches!(presentation.status, ToolCallStatus::Succeeded));
+    assert_eq!(presentation.target.as_deref(), Some("session-1"));
+    assert!(matches!(
+        &presentation.blocks[..],
+        [
+            DisplayBlock::Summary(summary),
+            DisplayBlock::CodeBlock {
+                content,
+                truncated_lines: 1,
+                show_line_numbers: false,
+                ..
+            },
+        ] if summary == "Session finished" && content == "done"
+    ));
+}
