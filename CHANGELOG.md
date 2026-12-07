@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`h-magic-context` plugin**: replaces the legacy Markdown `h-memory` crate
+  with a pure `chorda` plugin backed by SQLite (`~/.h/h.db`, WAL mode):
+  - Monotonic session paragraph numbers (`§N§`) with `ctx_reduce` (folded
+    tombstones + tool-pair preservation, excluded from organizer input) and
+    `ctx_expand` (verbatim recovery from SQLite).
+  - Asynchronous Compartment compaction (65% background Organizer emitting
+    validated `ORGANIZER_CONTRACT` XML with up to 6 continuity reference
+    compartments ≤ 1,800 chars each; 80% seamless swap-in keeping the tail;
+    40,000-token active compartment budget with oldest-first archival).
+  - Five-category memory store (`ARCHITECTURE`, `CONSTRAINTS`, `CONVENTIONS`,
+    `PREFERENCES`, `ENVIRONMENT`) with decay-aware scoring, `< 0.15`
+    auto-archival, 4,000-token `<project_memories>` injection at startup and
+    compartment swap-in, hybrid recall (bilingual ASCII+CJK FTS5 + optional
+    `sqlite-vec` + RRF + optional `/v1/rerank`), and `ctx_memory` /
+    `ctx_search` / `ctx_delete` tools.
+  - Background Dreamer agent (read-only project inspection + session/memory
+    tools) verifying and promoting `session_facts` and resolving stale
+    memories, triggered via idle timer, startup sweep with SQLite lease lock,
+    `/dream`, or `h dream`.
 - **Dedicated compaction model**: profiles may set `compact_model` so context
   compaction runs on a different model (typically a cheaper or faster one)
   instead of always using the conversation `model`; it falls back to `model`

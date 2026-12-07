@@ -737,4 +737,42 @@ bearer_token = "secret"
 
         assert!(error.contains("mcp.servers.search.command must not be empty"));
     }
+
+    #[test]
+    fn parses_optional_context_and_memory_configuration() {
+        let source = format!(
+            "{VALID}\n\
+             [context]\n\
+             compartment_budget_tokens = 32000\n\
+             \n\
+             [memory]\n\
+             alpha = 0.5\n\
+             inject_token_budget = 3000\n\
+             \n\
+             [memory.embedding]\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             api_key = \"emb-key\"\n\
+             model = \"text-embedding-3-small\"\n\
+             dimensions = 1536\n\
+             \n\
+             [memory.rerank]\n\
+             base_url = \"https://api.siliconflow.cn/v1\"\n\
+             api_key = \"rr-key\"\n\
+             model = \"BAAI/bge-reranker-v2-m3\"\n\
+             \n\
+             [memory.dreamer]\n\
+             idle_minutes = 10\n\
+             max_turns = 15\n"
+        );
+        let config = Config::parse(&source).unwrap();
+        let magic = config.magic_context();
+
+        assert_eq!(magic.context.compartment_budget_tokens, 32_000);
+        assert!((magic.memory.alpha - 0.5).abs() < 1e-9);
+        assert_eq!(magic.memory.inject_token_budget, 3_000);
+        assert_eq!(magic.memory.embedding.as_ref().unwrap().dimensions, 1536);
+        assert_eq!(magic.memory.rerank.as_ref().unwrap().top_n, 10);
+        assert_eq!(magic.memory.dreamer.idle_minutes, 10);
+        assert_eq!(magic.memory.dreamer.max_turns, 15);
+    }
 }

@@ -398,4 +398,25 @@ mod tests {
             ["same", "trailing-slash"]
         );
     }
+
+    #[test]
+    fn parses_dream_subcommand_arguments() {
+        let args = Args::try_parse_from([
+            "h",
+            "dream",
+            "--session",
+            "sess-42",
+            "--profile",
+            "deepseek",
+        ])
+        .unwrap();
+
+        match args.command {
+            Some(Command::Dream(dream)) => {
+                assert_eq!(dream.session.as_deref(), Some("sess-42"));
+                assert_eq!(dream.profile.as_deref(), Some("deepseek"));
+            }
+            other => panic!("expected dream subcommand, got {other:?}"),
+        }
+    }
 }

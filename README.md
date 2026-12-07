@@ -205,7 +205,16 @@ Inside the TUI:
 - `Esc` cancels the active turn.
 - `Ctrl+C` exits the application.
 - `/clear` archives the current context and starts a new session.
-- `/compact` manually compacts the current context.
+- `/compact` manually compacts the current context into a structured Compartment.
+- `/dream` runs Dreamer verification and fact promotion for the current session.
+
+You can also run Dreamer directly from the CLI for one session or all idle
+sessions with pending facts:
+
+```bash
+h dream
+h dream --session <SESSION_ID> --profile <PROFILE>
+```
 
 ## Skills and Instructions
 
@@ -227,25 +236,49 @@ Persistent instructions can be placed in `.h/AGENTS.md`, `~/.h/AGENTS.md`, or
 
 ```text
 .
-├── src/                  CLI entry point, chorda session wiring, `h serve`, and logging
-├── crates/h-core/        Agent runtime, context, providers, tools, Skills, and core plugins
-├── crates/h-mcp/         MCP configuration, stdio clients, and chorda plugin
-├── crates/h-memory/      Persistent user and project memory chorda plugin
-├── crates/h-tui/         Interactive terminal UI chorda plugin
-└── extensions/h-vscode/  VS Code chat extension backed by `h serve`
+├── src/                        CLI entry point, chorda session wiring, `h serve`, `h dream`, and logging
+├── crates/h-core/              Agent runtime, context, providers, tools, Skills, and core plugins
+├── crates/h-magic-context/     SQLite memory, §N§ paragraph control, async Compartments, and Dreamer plugin
+├── crates/h-mcp/               MCP configuration, stdio clients, and chorda plugin
+├── crates/h-tui/               Interactive terminal UI chorda plugin
+└── extensions/h-vscode/        VS Code chat extension backed by `h serve`
 ```
 
-Subsystems (core tools, startup prompts, memory, MCP servers, the main agent
-loop, and the TUI/headless frontends) run as `chorda` plugins so frontends and
-extensions can compose and intercept the runtime cleanly.
+Subsystems (core tools, startup prompts, `h-magic-context`, MCP servers, the
+main agent loop, and the TUI/headless frontends) run as `chorda` plugins so
+frontends and extensions can compose and intercept the runtime cleanly.
 
-## Memory
+## Context & Memory (`h-magic-context`)
 
-`h` stores persistent memory under `~/.h/memory`. User memory applies across
-repositories, while project memory is isolated by the current Git repository.
-Only bounded index snapshots are injected at startup; the agent can search and
-read every stored topic on demand. Memory topics are plain Markdown, and their
-generated `INDEX.md` files can be rebuilt from topic metadata.
+`h` persists session paragraphs (`§N§`), structured XML Compartments,
+candidate `session_facts`, and curated `memories` in SQLite (`~/.h/h.db`, WAL
+mode):
+
+- **Paragraph control**: every message carries a session-monotonic `§N§`
+  number. The model can fold obsolete messages with `ctx_reduce` (excluded
+  from both active context and Organizer input) and recover verbatim original
+  text anytime with `ctx_expand`.
+- **Async Compartment compaction**: at 65% of `context_window`, a background
+  Organizer compiles a structured XML Compartment (using up to 6 recent
+  compartments capped at 1,800 chars each for continuity); at 80%, the active
+  context swaps seamlessly to
+  `[system][<project_memories>][c1..ck][tail]` (active compartments bounded to
+  40,000 tokens, oldest archived first).
+- **Memory & hybrid recall**: five categories (`ARCHITECTURE`, `CONSTRAINTS`,
+  `CONVENTIONS`, `PREFERENCES`, `ENVIRONMENT`; only `PREFERENCES` is shared
+  globally across projects) scored with decay-aware LRU/spaced-repetition
+  (`S(t) < 0.15` auto-archived on injection; `<project_memories>` injected at
+  startup and compartment swap-in with a 4,000-token cap). `ctx_search` runs
+  bilingual ASCII+CJK SQLite FTS5 BM25 + optional `sqlite-vec` vector search +
+  RRF fusion + optional `/v1/rerank`, restoring any recalled archived entry.
+- **Background Dreamer**: verifies pending `session_facts` and stale signals
+  using read-only project tools (`read_file`, `grep`) and promotes verified
+  facts into `memories` via in-process idle timers, startup sweeps (with a
+  multi-process SQLite lease lock), `/dream`, or `h dream`.
+
+Optional `[context]` and `[memory]` tables in `~/.h/config.toml` customize
+compaction thresholds, scoring parameters, `[memory.embedding]`,
+`[memory.rerank]`, and `[memory.dreamer]`.
 
 ## Safety
 
