@@ -40,8 +40,11 @@ async fn main() -> anyhow::Result<()> {
 
     let mut args = cli::Args::parse();
 
-    if let Some(cli::Command::Serve(serve_args)) = args.command.take() {
-        return serve::run(serve_args).await;
+    if let Some(command) = args.command.take() {
+        return match command {
+            cli::Command::Serve(serve_args) => serve::run(serve_args).await,
+            cli::Command::Dream(dream_args) => run_dream(dream_args).await,
+        };
     }
 
     let (prompt, bootstrap) = (args.prompt.take(), Bootstrap::from(args.instruction.take()));
@@ -157,6 +160,47 @@ async fn run_prompt(
     stdout.flush()?;
 
     tracing::info!(event = "app.headless.completed");
+    Ok(())
+}
+
+async fn run_dream(args: cli::DreamArgs) -> anyhow::Result<()> {
+    let SelectedProfile {
+        llm_service,
+        magic_context_config,
+        ..
+    } = select_profile(args.profile.as_deref()).await?;
+
+    let db = h_magic_context::Db::open(magic_context_config.memory.resolved_db_path())?;
+    let recall =
+        h_magic_context::RecallEngine::new(db.clone(), magic_context_config.memory.clone())?;
+    let runner = h_magic_context::dreamer::DreamerRunner::new(
+        db,
+        recall,
+        llm_service,
+        magic_context_config.memory.dreamer,
+    );
+
+    let reports = match args.session {
+        Some(session_id) => {
+            let cwd = std::env::current_dir()?;
+            let scope_path = h_magic_context::scope::resolve_scope_path(&cwd)?;
+            vec![runner.dream_session(&session_id, &scope_path).await?]
+        }
+        None => runner.sweep_idle_sessions(false).await?,
+    };
+
+    let mut stdout = std::io::stdout().lock();
+    if reports.is_empty() {
+        writeln!(stdout, "No pending sessions to dream.")?;
+    } else {
+        for report in reports {
+            match report.skipped_reason {
+                Some(reason) => writeln!(stdout, "[{}] skipped ({reason})", report.session_id)?,
+                None => writeln!(stdout, "[{}] {}", report.session_id, report.summary)?,
+            }
+        }
+    }
+    stdout.flush()?;
     Ok(())
 }
 

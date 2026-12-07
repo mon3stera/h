@@ -5,9 +5,10 @@ use std::{env, sync::Arc};
 
 use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 use h_core::{
+    command::Command,
     pipeline::{
-        AgentCompact, AgentSessionBound, AgentSessionClosed, AgentTurnFinished, AgentTurnStarted,
-        ContextProjectorService,
+        AgentCompact, AgentPluginCommand, AgentSessionBound, AgentSessionClosed, AgentTurnFinished,
+        AgentTurnStarted, ContextProjectorService,
     },
     plugin::PromptSink,
     provider::LlmService,
@@ -18,6 +19,7 @@ use crate::{
     compactor::AsyncCompactor,
     config::MagicContextConfig,
     db::Db,
+    dreamer::DreamerRunner,
     recall::RecallEngine,
     scope::resolve_scope_path,
     session_state::{SessionRuntime, SessionRuntimeService},
@@ -125,8 +127,8 @@ impl Plugin for MagicContextPlugin {
         tools.push_with_presenter(CtxReduceTool::new(Arc::clone(&runtime)), CtxReducePresenter);
         tools.push_with_presenter(CtxExpandTool::new(Arc::clone(&runtime)), CtxExpandPresenter);
 
-        // Wire async 65% -> 80% Compartment compaction whenever LlmService is
-        // available in the kernel.
+        // Wire async 65% -> 80% Compartment compaction and Dreamer triggers
+        // whenever LlmService is available in the kernel.
         let compactor = ctx.get::<LlmService>().map(|llm| {
             let compactor = Arc::new(AsyncCompactor::new(
                 Arc::clone(&runtime),
@@ -138,6 +140,59 @@ impl Plugin for MagicContextPlugin {
                 let compactor = Arc::clone(&middleware_compactor);
                 async move { compactor.handle_compact(input).await }
             });
+
+            // Dreamer: manual `/dream`, startup sweep of leftover idle
+            // sessions, and periodic in-process idle check.
+            let dreamer = Arc::new(DreamerRunner::new(
+                db.clone(),
+                recall.clone(),
+                (*llm).clone(),
+                self.config.memory.dreamer.clone(),
+            ));
+
+            let cmd_dreamer = Arc::clone(&dreamer);
+            let cmd_scope = scope_path.clone();
+            ctx.middleware::<AgentPluginCommand, _, _>(move |input, next| {
+                let dreamer = Arc::clone(&cmd_dreamer);
+                let scope = cmd_scope.clone();
+                async move {
+                    if input.command == Command::Dream {
+                        dreamer.dream_session(&input.session_id, &scope).await?;
+                        Ok(true)
+                    } else {
+                        next.run(input).await
+                    }
+                }
+            });
+
+            // Startup sweep of non-running sessions idle past threshold.
+            let startup_dreamer = Arc::clone(&dreamer);
+            ctx.spawn(async move {
+                if let Err(error) = startup_dreamer.sweep_idle_sessions(true).await {
+                    tracing::warn!(
+                        event = "magic_context.dreamer.startup_sweep_failed",
+                        error = error.to_string(),
+                    );
+                }
+            });
+
+            // Periodic in-process idle watcher (checks every 60s).
+            let idle_dreamer = Arc::clone(&dreamer);
+            ctx.spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await; // skip immediate tick (handled by startup sweep)
+                loop {
+                    ticker.tick().await;
+                    if let Err(error) = idle_dreamer.sweep_idle_sessions(true).await {
+                        tracing::warn!(
+                            event = "magic_context.dreamer.idle_sweep_failed",
+                            error = error.to_string(),
+                        );
+                    }
+                }
+            });
+
             compactor
         });
 

@@ -6,6 +6,7 @@
 pub mod compactor;
 pub mod config;
 pub mod db;
+pub mod dreamer;
 pub mod embedding;
 pub mod organizer;
 pub mod plugin;

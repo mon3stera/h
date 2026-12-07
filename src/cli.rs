@@ -45,12 +45,26 @@ pub struct Args {
 pub enum Command {
     /// Serve a JSON-RPC API over stdio for IDE integration.
     Serve(ServeArgs),
+    /// Run background Dreamer verification and fact promotion now.
+    Dream(DreamArgs),
 }
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
     /// The profile new sessions default to. A session may override this per
     /// create request.
+    #[arg(long, value_name = "PROFILE", value_parser = non_blank)]
+    pub profile: Option<String>,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct DreamArgs {
+    /// Specific session id to dream; when omitted, sweeps all non-running
+    /// sessions that have pending facts or stale signals.
+    #[arg(long, value_name = "SESSION_ID", value_parser = non_blank)]
+    pub session: Option<String>,
+
+    /// Profile whose model / compact_model Dreamer uses.
     #[arg(long, value_name = "PROFILE", value_parser = non_blank)]
     pub profile: Option<String>,
 }

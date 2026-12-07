@@ -935,3 +935,179 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
 
     kernel.dispose().await;
 }
+
+#[tokio::test]
+async fn dreamer_verifies_promotes_facts_resolves_stale_and_enforces_readonly_project_tools() {
+    use h_core::{
+        provider::{Completion, LlmRuntime, LlmService},
+        tool::{ToolRegistry, ToolSink},
+    };
+    use serde_json::json;
+
+    use crate::{config::DreamerConfig, db::NewCompartment, dreamer::DreamerRunner};
+
+    struct DreamerExecutingLlm;
+
+    #[async_trait::async_trait]
+    impl LlmRuntime for DreamerExecutingLlm {
+        async fn complete(
+            &self,
+            _model: Option<&str>,
+            _input: &[h_core::context::Message],
+        ) -> anyhow::Result<Option<Completion>> {
+            Ok(None)
+        }
+
+        async fn run_subagent(
+            &self,
+            _model_override: Option<&str>,
+            _system_prompt: String,
+            tools: ToolSink,
+            _prompt: String,
+            _max_requests: usize,
+        ) -> anyhow::Result<String> {
+            let mut registry = ToolRegistry::new();
+            let mut names = Vec::new();
+            for contribution in tools.take() {
+                names.push(contribution.tool.name().to_owned());
+                registry.register_boxed_with_presenter(contribution.tool, contribution.presenter);
+            }
+
+            // Dreamer must have read-only project tools + session/memory tools,
+            // and NEVER destructive workspace tools.
+            assert!(names.contains(&"read_file".to_owned()));
+            assert!(names.contains(&"grep".to_owned()));
+            assert!(names.contains(&"dream_list_pending".to_owned()));
+            assert!(names.contains(&"ctx_memory".to_owned()));
+            assert!(!names.contains(&"write_file".to_owned()));
+            assert!(!names.contains(&"edit_file".to_owned()));
+            assert!(!names.contains(&"bash".to_owned()));
+
+            // 1. List pending items.
+            let pending = registry
+                .call(&h_core::tool::ToolCall::new(
+                    "t1",
+                    "dream_list_pending",
+                    json!({}),
+                ))
+                .await;
+            let pending_val: serde_json::Value =
+                serde_json::from_str(&pending.into_provider_output()).unwrap();
+            let fact_id = pending_val["facts"][0]["id"].as_i64().unwrap();
+            let stale_id = pending_val["stale_signals"][0]["id"].as_i64().unwrap();
+            let stale_mem_id = pending_val["stale_signals"][0]["memory_id"]
+                .as_i64()
+                .unwrap();
+
+            // 2. Promote the verified fact via ctx_memory + dream_resolve_fact.
+            let write_res = registry
+                .call(&h_core::tool::ToolCall::new(
+                    "t2",
+                    "ctx_memory",
+                    json!({
+                        "method": "write",
+                        "summary": "Verified WAL database path",
+                        "content": "h-magic-context stores SQLite WAL state at ~/.h/h.db.",
+                        "category": "ARCHITECTURE",
+                        "importance": 8.5
+                    }),
+                ))
+                .await;
+            let write_val: serde_json::Value =
+                serde_json::from_str(&write_res.into_provider_output()).unwrap();
+            let new_mem_id = write_val["id"].as_i64().unwrap();
+
+            registry
+                .call(&h_core::tool::ToolCall::new(
+                    "t3",
+                    "dream_resolve_fact",
+                    json!({
+                        "fact_id": fact_id,
+                        "decision": "promoted",
+                        "promoted_memory_id": new_mem_id,
+                        "note": "Verified against db.rs"
+                    }),
+                ))
+                .await;
+
+            // 3. Delete stale memory and resolve the signal.
+            registry
+                .call(&h_core::tool::ToolCall::new(
+                    "t4",
+                    "ctx_delete",
+                    json!({ "id": stale_mem_id }),
+                ))
+                .await;
+            registry
+                .call(&h_core::tool::ToolCall::new(
+                    "t5",
+                    "dream_resolve_stale",
+                    json!({
+                        "signal_id": stale_id,
+                        "decision": "resolved"
+                    }),
+                ))
+                .await;
+
+            Ok("Promoted 1 fact, resolved 1 stale memory.".to_owned())
+        }
+    }
+
+    let db = Db::open_in_memory().unwrap();
+    let recall = RecallEngine::new(db.clone(), MemoryConfig::default()).unwrap();
+
+    let obsolete = recall
+        .write_memory(NewMemory {
+            category: MemoryCategory::Architecture,
+            scope_path: "/repo/a".to_owned(),
+            summary: "Uses Markdown topics directory".to_owned(),
+            content: "Legacy Markdown memory".to_owned(),
+            importance: 6.0,
+        })
+        .await
+        .unwrap();
+
+    db.upsert_session("sess-dream", "/repo/a", "idle", true)
+        .unwrap();
+    db.save_compartment_with_outputs(
+        &NewCompartment {
+            session_id: "sess-dream",
+            scope_path: "/repo/a",
+            seq: 1,
+            title: "Migration",
+            episode_type: "refactor",
+            xml: "<compartment title=\"Migration\" episode_type=\"refactor\"/>",
+            start_paragraph: 1,
+            end_paragraph: 4,
+            tokens: 100,
+        },
+        &[("h-magic-context uses ~/.h/h.db WAL".to_owned(), 8.5)],
+        &[(obsolete.id, "Replaced by SQLite".to_owned())],
+    )
+    .unwrap();
+
+    let runner = DreamerRunner::new(
+        db.clone(),
+        recall.clone(),
+        LlmService(Arc::new(DreamerExecutingLlm)),
+        DreamerConfig::default(),
+    );
+
+    let reports = runner.sweep_idle_sessions(false).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].skipped_reason.is_none());
+    assert!(reports[0].summary.contains("Promoted 1 fact"));
+
+    // Pending queues are now empty, old memory deleted, new memory live!
+    assert!(db.list_pending_facts("sess-dream").unwrap().is_empty());
+    assert!(
+        db.list_pending_stale_signals("sess-dream")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.get_memory(obsolete.id).unwrap().is_none());
+
+    let active = db.list_active_for_scope("/repo/a").unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].summary, "Verified WAL database path");
+}

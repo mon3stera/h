@@ -1,0 +1,547 @@
+//! Background Dreamer: verifies candidate `session_facts` and
+//! `memory_stale_signals` against the actual repository and session history,
+//! promoting verified facts into the `memories` table and resolving outdated
+//! memories.
+
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use h_core::{
+    provider::LlmService,
+    tool::{
+        DefaultPresenter, FileBufferStore, GrepPresenter, GrepTool, ReadFilePresenter,
+        ReadFileTool, ToolOutput, ToolSink, TypedTool,
+    },
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    config::DreamerConfig,
+    db::{CompartmentRow, Db, SessionFactRow, StaleSignalRow},
+    recall::RecallEngine,
+    tools::{
+        CtxDeletePresenter, CtxDeleteTool, CtxMemoryPresenter, CtxMemoryTool, CtxSearchPresenter,
+        CtxSearchTool, ParagraphSpec, parse_paragraph_spec,
+    },
+};
+
+const DREAM_LEASE_SECS: i64 = 600;
+
+pub const DREAMER_SYSTEM_PROMPT: &str = "\
+You are the background Dreamer for an AI coding assistant's memory system.
+Your job is to verify candidate `session_facts` and `memory_stale_signals` extracted from a finished or idle session, promote genuinely durable and verified facts into persistent memory, and clean up any contradicted/obsolete memories.
+
+Available tools:
+- Session inspection: `dream_list_pending`, `dream_read_compartments`, `dream_read_paragraphs`
+- Read-only project verification: `read_file`, `grep`
+- Memory operations: `ctx_search`, `ctx_memory`, `ctx_delete`, `dream_resolve_fact`, `dream_resolve_stale`
+
+Procedure:
+1. Call `dream_list_pending` to retrieve every pending fact and stale signal for this session.
+2. When a fact asserts something about the codebase, architecture, configuration, or conventions, verify it using `read_file` / `grep` and/or `dream_read_compartments` / `dream_read_paragraphs`. Reject facts that are wrong, unverified speculation, secrets, or one-off transient task progress.
+3. For every verified durable fact:
+   - ALWAYS call `ctx_search` first to check for existing similar or conflicting memories.
+   - Use `ctx_memory(method=\"write\")` to create a new memory or `ctx_memory(method=\"update\", id=...)` to merge into an existing one.
+   - Call `dream_resolve_fact(fact_id=..., decision=\"promoted\", promoted_memory_id=...)`.
+4. For every rejected fact, call `dream_resolve_fact(fact_id=..., decision=\"rejected\", note=...)`.
+5. For every pending stale signal:
+   - Read the referenced memory via `ctx_search(id=...)` and verify against current evidence.
+   - Update or delete it if confirmed stale, then call `dream_resolve_stale(signal_id=..., decision=\"resolved\" | \"dismissed\")`.
+6. Finish with a brief summary of what was promoted, rejected, and resolved.";
+
+#[derive(Clone, Debug)]
+pub struct DreamReport {
+    pub session_id: String,
+    pub skipped_reason: Option<&'static str>,
+    pub summary: String,
+}
+
+#[derive(Clone)]
+pub struct DreamerRunner {
+    db: Db,
+    recall: RecallEngine,
+    llm: LlmService,
+    config: DreamerConfig,
+    worker_id: String,
+}
+
+impl DreamerRunner {
+    pub fn new(db: Db, recall: RecallEngine, llm: LlmService, config: DreamerConfig) -> Self {
+        Self {
+            db,
+            recall,
+            llm,
+            config,
+            worker_id: format!("dreamer-{}", Uuid::new_v4()),
+        }
+    }
+
+    pub fn config(&self) -> &DreamerConfig {
+        &self.config
+    }
+
+    /// Runs Dreamer on a single session if it has pending facts or stale
+    /// signals and the SQLite lease can be acquired.
+    pub async fn dream_session(
+        &self,
+        session_id: &str,
+        scope_path: &str,
+    ) -> anyhow::Result<DreamReport> {
+        let pending_facts = self.db.list_pending_facts(session_id)?;
+        let pending_stale = self.db.list_pending_stale_signals(session_id)?;
+        if pending_facts.is_empty() && pending_stale.is_empty() {
+            return Ok(DreamReport {
+                session_id: session_id.to_owned(),
+                skipped_reason: Some("nothing_pending"),
+                summary: "No pending facts or stale signals.".to_owned(),
+            });
+        }
+
+        if !self
+            .db
+            .try_acquire_dream_lease(session_id, &self.worker_id, DREAM_LEASE_SECS)?
+        {
+            return Ok(DreamReport {
+                session_id: session_id.to_owned(),
+                skipped_reason: Some("lease_held"),
+                summary: "Another worker is already dreaming this session.".to_owned(),
+            });
+        }
+
+        tracing::info!(
+            event = "magic_context.dreamer.started",
+            session_id,
+            pending_facts = pending_facts.len(),
+            pending_stale = pending_stale.len(),
+        );
+
+        let tools = self.build_dreamer_tools(session_id, scope_path);
+        let prompt = format!(
+            "Verify and process all pending session_facts ({}) and memory_stale_signals ({}) \
+             for session `{session_id}` (project scope `{scope_path}`).",
+            pending_facts.len(),
+            pending_stale.len(),
+        );
+
+        let result = self
+            .llm
+            .0
+            .run_subagent(
+                self.config.model.as_deref(),
+                DREAMER_SYSTEM_PROMPT.to_owned(),
+                tools,
+                prompt,
+                self.config.max_turns.max(1),
+            )
+            .await;
+
+        let mark_dreamed = result.is_ok();
+        let _ = self
+            .db
+            .release_dream_lease(session_id, &self.worker_id, mark_dreamed);
+
+        match result {
+            Ok(summary) => {
+                tracing::info!(event = "magic_context.dreamer.completed", session_id);
+                Ok(DreamReport {
+                    session_id: session_id.to_owned(),
+                    skipped_reason: None,
+                    summary,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "magic_context.dreamer.failed",
+                    session_id,
+                    error = error.to_string(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Scans all non-running sessions with pending facts/stale signals (optionally
+    /// gated by `idle_minutes`) and runs Dreamer on each.
+    pub async fn sweep_idle_sessions(
+        &self,
+        respect_idle_window: bool,
+    ) -> anyhow::Result<Vec<DreamReport>> {
+        let cutoff = if respect_idle_window {
+            Some(Utc::now() - Duration::minutes(self.config.idle_minutes as i64))
+        } else {
+            None
+        };
+
+        let sessions = self.db.find_sessions_needing_dream(cutoff)?;
+        let mut reports = Vec::with_capacity(sessions.len());
+
+        for sess in sessions {
+            match self.dream_session(&sess.session_id, &sess.scope_path).await {
+                Ok(report) => reports.push(report),
+                Err(error) => reports.push(DreamReport {
+                    session_id: sess.session_id,
+                    skipped_reason: Some("error"),
+                    summary: format!("Dreamer failed: {error}"),
+                }),
+            }
+        }
+
+        Ok(reports)
+    }
+
+    /// Builds the strictly scoped Dreamer toolset:
+    /// - Read-only project tools: `read_file`, `grep`
+    /// - Session inspection: `dream_list_pending`, `dream_read_compartments`, `dream_read_paragraphs`
+    /// - Memory DB tools: `ctx_search`, `ctx_memory`, `ctx_delete`, `dream_resolve_fact`, `dream_resolve_stale`
+    pub fn build_dreamer_tools(&self, session_id: &str, scope_path: &str) -> ToolSink {
+        let sink = ToolSink::new();
+
+        // Read-only workspace inspection.
+        sink.push_with_presenter(
+            ReadFileTool::new(FileBufferStore::default()),
+            ReadFilePresenter,
+        );
+        sink.push_with_presenter(GrepTool, GrepPresenter);
+
+        // Session inspection & resolution tools.
+        let sid = Arc::<str>::from(session_id);
+        sink.push_with_presenter(
+            DreamListPendingTool {
+                db: self.db.clone(),
+                session_id: Arc::clone(&sid),
+            },
+            DefaultPresenter,
+        );
+        sink.push_with_presenter(
+            DreamReadCompartmentsTool {
+                db: self.db.clone(),
+                session_id: Arc::clone(&sid),
+            },
+            DefaultPresenter,
+        );
+        sink.push_with_presenter(
+            DreamReadParagraphsTool {
+                db: self.db.clone(),
+                session_id: sid,
+            },
+            DefaultPresenter,
+        );
+        sink.push_with_presenter(
+            DreamResolveFactTool {
+                db: self.db.clone(),
+            },
+            DefaultPresenter,
+        );
+        sink.push_with_presenter(
+            DreamResolveStaleTool {
+                db: self.db.clone(),
+            },
+            DefaultPresenter,
+        );
+
+        // Memory DB tools.
+        sink.push_with_presenter(
+            CtxSearchTool::new(self.recall.clone(), scope_path),
+            CtxSearchPresenter,
+        );
+        sink.push_with_presenter(
+            CtxMemoryTool::new(self.recall.clone(), scope_path),
+            CtxMemoryPresenter,
+        );
+        sink.push_with_presenter(CtxDeleteTool::new(self.recall.clone()), CtxDeletePresenter);
+
+        sink
+    }
+}
+
+#[derive(Clone)]
+struct DreamListPendingTool {
+    db: Db,
+    session_id: Arc<str>,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct EmptyArgs {}
+
+#[derive(Serialize)]
+struct PendingFactDto {
+    id: i64,
+    compartment_id: Option<i64>,
+    fact: String,
+    importance: f64,
+}
+
+#[derive(Serialize)]
+struct PendingStaleDto {
+    id: i64,
+    memory_id: i64,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct DreamListPendingOutput {
+    session_id: String,
+    facts: Vec<PendingFactDto>,
+    stale_signals: Vec<PendingStaleDto>,
+}
+
+#[async_trait::async_trait]
+impl TypedTool for DreamListPendingTool {
+    type Arguments = EmptyArgs;
+    type Output = DreamListPendingOutput;
+
+    fn name(&self) -> &'static str {
+        "dream_list_pending"
+    }
+
+    fn description(&self) -> &'static str {
+        "List all pending session_facts and memory_stale_signals awaiting verification for this session."
+    }
+
+    async fn call(&self, _args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {
+        let facts: Vec<PendingFactDto> = self
+            .db
+            .list_pending_facts(&self.session_id)?
+            .into_iter()
+            .map(|f: SessionFactRow| PendingFactDto {
+                id: f.id,
+                compartment_id: f.compartment_id,
+                fact: f.fact,
+                importance: f.importance,
+            })
+            .collect();
+        let stale_signals: Vec<PendingStaleDto> = self
+            .db
+            .list_pending_stale_signals(&self.session_id)?
+            .into_iter()
+            .map(|s: StaleSignalRow| PendingStaleDto {
+                id: s.id,
+                memory_id: s.memory_id,
+                reason: s.reason,
+            })
+            .collect();
+
+        Ok(ToolOutput::new(DreamListPendingOutput {
+            session_id: self.session_id.to_string(),
+            facts,
+            stale_signals,
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct DreamReadCompartmentsTool {
+    db: Db,
+    session_id: Arc<str>,
+}
+
+#[derive(Serialize)]
+struct CompartmentDto {
+    id: i64,
+    seq: i64,
+    title: String,
+    episode_type: String,
+    start_paragraph: i64,
+    end_paragraph: i64,
+    xml: String,
+}
+
+#[derive(Serialize)]
+struct DreamReadCompartmentsOutput {
+    compartments: Vec<CompartmentDto>,
+}
+
+#[async_trait::async_trait]
+impl TypedTool for DreamReadCompartmentsTool {
+    type Arguments = EmptyArgs;
+    type Output = DreamReadCompartmentsOutput;
+
+    fn name(&self) -> &'static str {
+        "dream_read_compartments"
+    }
+
+    fn description(&self) -> &'static str {
+        "Read all compartments (active and archived) recorded for this session."
+    }
+
+    async fn call(&self, _args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {
+        let compartments = self
+            .db
+            .load_compartments(&self.session_id, true)?
+            .into_iter()
+            .map(|c: CompartmentRow| CompartmentDto {
+                id: c.id,
+                seq: c.seq,
+                title: c.title,
+                episode_type: c.episode_type,
+                start_paragraph: c.start_paragraph,
+                end_paragraph: c.end_paragraph,
+                xml: c.xml,
+            })
+            .collect();
+
+        Ok(ToolOutput::new(DreamReadCompartmentsOutput {
+            compartments,
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct DreamReadParagraphsTool {
+    db: Db,
+    session_id: Arc<str>,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct DreamReadParagraphsArgs {
+    /// Paragraph numbers or ranges (e.g. `"1-10"`).
+    paragraphs: ParagraphSpec,
+}
+
+#[derive(Serialize)]
+struct DreamParagraphDto {
+    seq: i64,
+    role: String,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct DreamReadParagraphsOutput {
+    paragraphs: Vec<DreamParagraphDto>,
+}
+
+#[async_trait::async_trait]
+impl TypedTool for DreamReadParagraphsTool {
+    type Arguments = DreamReadParagraphsArgs;
+    type Output = DreamReadParagraphsOutput;
+
+    fn name(&self) -> &'static str {
+        "dream_read_paragraphs"
+    }
+
+    fn description(&self) -> &'static str {
+        "Read verbatim session paragraphs by number or range from SQLite to verify a candidate fact."
+    }
+
+    async fn call(&self, args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {
+        let seqs = parse_paragraph_spec(&args.paragraphs)?;
+        let paragraphs = self
+            .db
+            .load_paragraphs_by_seqs(&self.session_id, &seqs)?
+            .into_iter()
+            .map(|p| DreamParagraphDto {
+                seq: p.seq,
+                role: p.role,
+                content: p.content,
+            })
+            .collect();
+
+        Ok(ToolOutput::new(DreamReadParagraphsOutput { paragraphs }))
+    }
+}
+
+#[derive(Clone)]
+struct DreamResolveFactTool {
+    db: Db,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum FactDecision {
+    Promoted,
+    Rejected,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct DreamResolveFactArgs {
+    fact_id: i64,
+    decision: FactDecision,
+    /// Required when `decision` is `promoted`: the id returned by `ctx_memory`.
+    #[serde(default)]
+    promoted_memory_id: Option<i64>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DreamResolveOutput {
+    id: i64,
+    updated: bool,
+}
+
+#[async_trait::async_trait]
+impl TypedTool for DreamResolveFactTool {
+    type Arguments = DreamResolveFactArgs;
+    type Output = DreamResolveOutput;
+
+    fn name(&self) -> &'static str {
+        "dream_resolve_fact"
+    }
+
+    fn description(&self) -> &'static str {
+        "Mark a pending session_fact as `promoted` (with `promoted_memory_id`) or `rejected`."
+    }
+
+    async fn call(&self, args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {
+        let status = match args.decision {
+            FactDecision::Promoted => "promoted",
+            FactDecision::Rejected => "rejected",
+        };
+        let updated = self.db.resolve_fact(
+            args.fact_id,
+            status,
+            args.promoted_memory_id,
+            args.note.as_deref(),
+        )?;
+        Ok(ToolOutput::new(DreamResolveOutput {
+            id: args.fact_id,
+            updated,
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct DreamResolveStaleTool {
+    db: Db,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum StaleDecision {
+    Resolved,
+    Dismissed,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct DreamResolveStaleArgs {
+    signal_id: i64,
+    decision: StaleDecision,
+}
+
+#[async_trait::async_trait]
+impl TypedTool for DreamResolveStaleTool {
+    type Arguments = DreamResolveStaleArgs;
+    type Output = DreamResolveOutput;
+
+    fn name(&self) -> &'static str {
+        "dream_resolve_stale"
+    }
+
+    fn description(&self) -> &'static str {
+        "Mark a pending memory_stale_signal as `resolved` (after updating/deleting the stale memory) or `dismissed`."
+    }
+
+    async fn call(&self, args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {
+        let status = match args.decision {
+            StaleDecision::Resolved => "resolved",
+            StaleDecision::Dismissed => "dismissed",
+        };
+        let updated = self.db.resolve_stale_signal(args.signal_id, status)?;
+        Ok(ToolOutput::new(DreamResolveOutput {
+            id: args.signal_id,
+            updated,
+        }))
+    }
+}
