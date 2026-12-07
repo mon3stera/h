@@ -103,6 +103,14 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         ]
     }
 
+    fn provides(&self) -> Vec<ServiceKey> {
+        vec![
+            ServiceKey::of::<ViewEvents>(),
+            ServiceKey::of::<SessionInfo>(),
+            ServiceKey::of::<LoopDone>(),
+        ]
+    }
+
     async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
         let (Some(sink), Some(commands), Some(start)) = (
             ctx.get::<ToolSink>(),
@@ -122,8 +130,11 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
             anyhow::bail!("the agent loop plugin cannot start twice");
         };
 
+        let view_bus = Arc::new(EventBus::new());
         let mut agent = Agent::new(provider);
         agent
+            .with_view_bus(Arc::clone(&view_bus))
+            .with_kernel_ctx(ctx.clone())
             .with_auto_compact_token_limit(self.params.auto_compact_token_limit)
             .with_tool_summary_turn_interval(self.params.tool_summary_turn_interval);
 
@@ -136,7 +147,7 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
 
         let (done_tx, done_rx) = oneshot::channel();
 
-        ctx.provide(Arc::new(ViewEvents(agent.view_events()))).await;
+        ctx.provide(Arc::new(ViewEvents(view_bus))).await;
         ctx.provide(Arc::new(SessionInfo {
             session_id: agent.session_id(),
             prompts: agent.prompts(),
@@ -386,5 +397,259 @@ mod tests {
         assert!(error.to_string().contains("start signal"));
 
         kernel.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn sibling_plugin_middlewares_fire_through_the_loop_plugin() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use serde_json::{Value, json};
+
+        use crate::{
+            pipeline::{AgentPostStep, AgentPreRequest, AgentToolGate},
+            tool::{DynTool, Summary, ToolCall, ToolCallResult, ToolOutput},
+        };
+
+        struct PanicIfCalledTool {
+            called: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl DynTool for PanicIfCalledTool {
+            fn name(&self) -> &str {
+                "blocked"
+            }
+
+            fn description(&self) -> &str {
+                "must be blocked by policy middleware"
+            }
+
+            fn input_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn definition(&self) -> anyhow::Result<ToolDefinition> {
+                Ok(ToolDefinition {
+                    name: "blocked".to_owned(),
+                    description: "must be blocked by policy middleware".to_owned(),
+                    arguments: json!({ "type": "object" }),
+                })
+            }
+
+            async fn call(&self, _arguments: Value) -> anyhow::Result<ToolOutput<Value>> {
+                self.called.store(true, Ordering::SeqCst);
+                Ok(ToolOutput::new(json!({ "ok": true })))
+            }
+
+            fn compact(&self, _summary: &Summary) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+
+            async fn cancel(&self, _arguments: Value) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ToolCallThenDoneProvider {
+            requests: AtomicUsize,
+            seen_messages: Arc<Mutex<Vec<Vec<Message>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for ToolCallThenDoneProvider {
+            fn model(&self) -> &str {
+                "test-model"
+            }
+
+            fn thinking_effort(&self) -> Option<&str> {
+                None
+            }
+
+            fn define_tools(&mut self, _specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn stream(
+                &self,
+                input: &[Message],
+            ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+                self.seen_messages
+                    .lock()
+                    .expect("seen_messages lock")
+                    .push(input.to_vec());
+
+                let request = self.requests.fetch_add(1, Ordering::SeqCst);
+                let signals = match request {
+                    0 => vec![
+                        ProviderSignal::ToolCallStarted(ToolCall::new(
+                            "call-1",
+                            "blocked",
+                            json!({}),
+                        )),
+                        ProviderSignal::Completed {
+                            reason: CompletedReason::NeedCall,
+                            usage: None,
+                        },
+                    ],
+                    1 => vec![
+                        ProviderSignal::TextDelta("acknowledged".to_owned()),
+                        ProviderSignal::Completed {
+                            reason: CompletedReason::Final,
+                            usage: None,
+                        },
+                    ],
+                    _ => Vec::new(),
+                };
+
+                Ok(Box::pin(stream::iter(signals.into_iter().map(Ok))))
+            }
+        }
+
+        struct PolicyPlugin {
+            gate_hits: Arc<AtomicUsize>,
+            pre_request_hits: Arc<AtomicUsize>,
+            post_step_hits: Arc<AtomicUsize>,
+        }
+
+        #[chorda::async_trait]
+        impl Plugin for PolicyPlugin {
+            fn name(&self) -> &str {
+                "test-policy"
+            }
+
+            async fn apply(&self, ctx: Ctx) -> anyhow::Result<()> {
+                let gate_hits = Arc::clone(&self.gate_hits);
+                ctx.middleware::<AgentToolGate, _, _>(move |call, _next| {
+                    let gate_hits = Arc::clone(&gate_hits);
+                    async move {
+                        gate_hits.fetch_add(1, Ordering::SeqCst);
+                        ToolCallResult::failure(call.id().clone(), "denied by sibling plugin")
+                    }
+                });
+
+                let pre_request_hits = Arc::clone(&self.pre_request_hits);
+                ctx.middleware::<AgentPreRequest, _, _>(move |mut messages, next| {
+                    let pre_request_hits = Arc::clone(&pre_request_hits);
+                    async move {
+                        pre_request_hits.fetch_add(1, Ordering::SeqCst);
+                        messages.push(Message::System("middleware-tag".to_owned()));
+                        next.run(messages).await
+                    }
+                });
+
+                let post_step_hits = Arc::clone(&self.post_step_hits);
+                ctx.middleware::<AgentPostStep, _, _>(move |report, next| {
+                    let post_step_hits = Arc::clone(&post_step_hits);
+                    async move {
+                        post_step_hits.fetch_add(1, Ordering::SeqCst);
+                        next.run(report).await
+                    }
+                });
+
+                Ok(())
+            }
+        }
+
+        let kernel = Kernel::new();
+        let root = kernel.root_ctx();
+
+        let sink = ToolSink::new();
+        let tool_called = Arc::new(AtomicBool::new(false));
+        sink.push(PanicIfCalledTool {
+            called: Arc::clone(&tool_called),
+        });
+
+        let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
+        let (start_tx, start_rx) = oneshot::channel();
+
+        root.provide(Arc::new(sink)).await;
+        root.provide(Arc::new(LoopCommands(Arc::new(tokio::sync::Mutex::new(
+            Some(command_rx),
+        )))))
+        .await;
+        root.provide(Arc::new(LoopStart(Arc::new(tokio::sync::Mutex::new(
+            Some(start_rx),
+        )))))
+        .await;
+
+        let gate_hits = Arc::new(AtomicUsize::new(0));
+        let pre_request_hits = Arc::new(AtomicUsize::new(0));
+        let post_step_hits = Arc::new(AtomicUsize::new(0));
+
+        let policy_fiber = root.register(PolicyPlugin {
+            gate_hits: Arc::clone(&gate_hits),
+            pre_request_hits: Arc::clone(&pre_request_hits),
+            post_step_hits: Arc::clone(&post_step_hits),
+        });
+        policy_fiber.wait_ready().await.expect("policy starts");
+
+        let archive_dir =
+            std::env::temp_dir().join(format!("h-loop-plugin-test-{}", uuid::Uuid::new_v4()));
+        let seen_messages = Arc::new(Mutex::new(Vec::new()));
+        let plugin = AgentLoopPlugin::new(
+            ToolCallThenDoneProvider {
+                requests: AtomicUsize::new(0),
+                seen_messages: Arc::clone(&seen_messages),
+            },
+            LoopParams {
+                context_window: 100_000,
+                auto_compact_token_limit: usize::MAX,
+                tool_summary_turn_interval: NonZeroUsize::new(1).unwrap(),
+                rebroadcast_on_start: false,
+                archive_dir: Some(archive_dir.clone()),
+            },
+            Box::new(|_agent| Box::pin(async { Ok(()) })),
+        );
+
+        let loop_fiber = root.register(plugin);
+        loop_fiber.wait_ready().await.expect("the loop starts");
+
+        let lens = loop_fiber.ctx();
+        let view = lens.get::<ViewEvents>().expect("view events published");
+        let done = lens.get::<LoopDone>().expect("done slot published");
+
+        let mut events = view.0.subscribe();
+        start_tx.send(()).expect("start signal");
+        command_tx
+            .send(AgentCommand::Prompt(UserInput::from("run blocked tool")))
+            .await
+            .expect("send prompt");
+
+        while let Some(event) = events.recv().await {
+            if matches!(event, AgentViewEvent::TurnFinished { .. }) {
+                break;
+            }
+        }
+
+        drop(command_tx);
+        let done_rx = done.0.lock().await.take().expect("done receiver");
+        done_rx.await.expect("loop done").expect("archive succeeds");
+
+        assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            !tool_called.load(Ordering::SeqCst),
+            "denied tool call must never reach the underlying tool"
+        );
+        assert_eq!(pre_request_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(post_step_hits.load(Ordering::SeqCst), 2);
+
+        let seen = seen_messages.lock().expect("seen_messages lock");
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0]
+                .iter()
+                .any(|m| matches!(m, Message::System(s) if s == "middleware-tag")),
+            "AgentPreRequest middleware should have injected a system message"
+        );
+        assert!(
+            seen[1].iter().any(|m| matches!(
+                m,
+                Message::ToolCallResult { output, .. } if output.contains("denied by sibling plugin")
+            )),
+            "denied tool result should be fed back to the provider"
+        );
+
+        kernel.dispose().await;
+        let _ = std::fs::remove_dir_all(&archive_dir);
     }
 }

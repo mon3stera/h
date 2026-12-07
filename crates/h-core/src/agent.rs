@@ -142,11 +142,13 @@ where
         self.view_bus.subscribe()
     }
 
-    /// The view-event bus, for a host that needs the bus itself: the loop
-    /// plugin publishes it as the session's
-    /// [`ViewEvents`](crate::loop_plugin::ViewEvents) service.
-    pub fn view_events(&self) -> Arc<EventBus<AgentViewEvent>> {
-        Arc::clone(&self.view_bus)
+    /// Replaces the agent's view-event bus with one owned by the host or
+    /// kernel (for example [`AgentLoopPlugin`](crate::loop_plugin::AgentLoopPlugin),
+    /// which publishes the same bus as the [`ViewEvents`](crate::loop_plugin::ViewEvents)
+    /// service).
+    pub fn with_view_bus(&mut self, bus: Arc<EventBus<AgentViewEvent>>) -> &mut Self {
+        self.view_bus = bus;
+        self
     }
 
     /// Adopts every tool contributed to `sink` into the registry. This is how
