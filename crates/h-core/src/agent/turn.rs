@@ -20,7 +20,7 @@ use crate::{
     pipeline::{
         AgentTurnFinished, AgentTurnStarted, StepReport, TurnFinishedEvent, TurnLifecycleEvent,
     },
-    tool::{ToolCall, ToolCallResult},
+    tool::{ToolCall, ToolCallResult, ToolProgressReporter},
 };
 
 pub(super) const INTERRUPTED_BY_USER: &str = "interrupted by user";
@@ -43,11 +43,23 @@ where
     /// the call or rewrite its arguments before that happens.
     pub(super) async fn handle_tool_call(&self, call: &ToolCall) -> ToolCallResult {
         let tool = Arc::clone(&self.tool);
+        let view_bus = self.view_bus.clone();
 
         let execute = move |call: ToolCall| {
             let tool = Arc::clone(&tool);
+            let view_bus = view_bus.clone();
 
-            async move { tool.call(&call).await }
+            async move {
+                let progress_tool = Arc::clone(&tool);
+                let progress_call = call.clone();
+                let progress = ToolProgressReporter::new(move |update| {
+                    view_bus.broadcast(AgentViewEvent::Tool(
+                        progress_tool.present_progress(&progress_call, &update),
+                    ));
+                });
+
+                tool.call_with_progress(&call, progress).await
+            }
         };
 
         match &self.ctx {

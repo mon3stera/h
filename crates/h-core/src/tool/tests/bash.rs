@@ -178,6 +178,68 @@ fn bash_presenter_keeps_four_lines_without_an_omission_marker() {
 }
 
 #[test]
+fn bash_presenter_reports_nonzero_exit_code_in_compact_summary() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_blocking",
+            "command": "false",
+        }),
+    );
+    let result = ToolCallResult::success(
+        call.id.clone(),
+        serde_json::to_value(BashToolOutput::RanBlocking {
+            output: "boom\n".to_owned(),
+            exit_code: Some(2),
+            signal: None,
+        })
+        .unwrap(),
+    );
+
+    let presentation = BashPresenter.completed(&call, &result);
+
+    assert!(matches!(
+        &presentation.blocks[..],
+        [DisplayBlock::Summary(summary)] if summary == "Command exited with code 2"
+    ));
+    assert!(matches!(
+        &presentation.detail_blocks[..],
+        [DisplayBlock::CodeBlock { content, .. }] if content == "boom"
+    ));
+}
+
+#[test]
+fn bash_presenter_renders_streaming_progress_in_always_visible_blocks() {
+    let call = call(
+        "bash",
+        json!({
+            "action": "run_blocking",
+            "command": "cargo test",
+        }),
+    );
+
+    let presentation = BashPresenter.progress(
+        &call,
+        &ToolProgress::Output {
+            content: "line 9\nline 10".to_owned(),
+            omitted_lines: 8,
+        },
+    );
+
+    assert!(matches!(presentation.status, ToolCallStatus::Running));
+    assert!(matches!(
+        &presentation.blocks[..],
+        [DisplayBlock::CodeBlock {
+            language: Some(language),
+            content,
+            truncated_lines: 3,
+            show_line_numbers: false,
+            start_line_number: 1,
+        }] if language == "console" && content == "... +8 lines\nline 9\nline 10"
+    ));
+}
+
+#[test]
 fn bash_presenter_surfaces_a_terminating_signal_without_output() {
     let call = call(
         "bash",

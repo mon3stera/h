@@ -45,11 +45,19 @@ async fn wait_until_done(tool: &TmuxBashTool, session_id: &str) {
     .expect("the tmux command should finish");
 }
 
+fn noop_progress() -> ToolProgressReporter {
+    ToolProgressReporter::noop()
+}
+
 #[tokio::test]
 async fn brief_success_keeps_output_in_file() {
-    let result = run_blocking("printf stdout; printf stderr >&2".to_owned(), true)
-        .await
-        .unwrap();
+    let result = run_blocking(
+        "printf stdout; printf stderr >&2".to_owned(),
+        true,
+        &noop_progress(),
+    )
+    .await
+    .unwrap();
     let BashToolOutput::Succeeded {
         summary,
         output_path: Some(output_path),
@@ -74,7 +82,9 @@ async fn brief_success_keeps_output_in_file() {
 #[tokio::test]
 async fn blocking_preserves_output_order() {
     let command = "printf out1; printf err1 >&2; printf out2; printf err2 >&2";
-    let result = run_blocking(command.to_owned(), false).await.unwrap();
+    let result = run_blocking(command.to_owned(), false, &noop_progress())
+        .await
+        .unwrap();
 
     assert!(matches!(
         result,
@@ -88,9 +98,13 @@ async fn blocking_preserves_output_order() {
 
 #[tokio::test]
 async fn brief_does_not_hide_failed_output() {
-    let result = run_blocking("printf failure; exit 7".to_owned(), true)
-        .await
-        .unwrap();
+    let result = run_blocking(
+        "printf failure; exit 7".to_owned(),
+        true,
+        &noop_progress(),
+    )
+    .await
+    .unwrap();
 
     assert!(matches!(
         result,
@@ -105,7 +119,9 @@ async fn brief_does_not_hide_failed_output() {
 #[tokio::test]
 async fn non_brief_success_saves_full_output_when_the_preview_is_truncated() {
     let command = "i=0; while [ \"$i\" -lt 20000 ]; do printf x; i=$((i + 1)); done";
-    let result = run_blocking(command.to_owned(), false).await.unwrap();
+    let result = run_blocking(command.to_owned(), false, &noop_progress())
+        .await
+        .unwrap();
     let BashToolOutput::RanBlocking {
         output,
         exit_code: Some(0),
@@ -130,7 +146,9 @@ async fn non_brief_success_saves_full_output_when_the_preview_is_truncated() {
 
 #[tokio::test]
 async fn blocking_reports_a_nonzero_exit_code() {
-    let result = run_blocking("exit 7".to_owned(), false).await.unwrap();
+    let result = run_blocking("exit 7".to_owned(), false, &noop_progress())
+        .await
+        .unwrap();
 
     assert!(matches!(
         result,
@@ -154,7 +172,7 @@ async fn blocking_reports_a_nonzero_exit_code() {
 
 #[tokio::test]
 async fn blocking_reports_the_terminating_signal() {
-    let result = run_blocking("kill -TERM $$".to_owned(), false)
+    let result = run_blocking("kill -TERM $$".to_owned(), false, &noop_progress())
         .await
         .unwrap();
 
@@ -201,7 +219,7 @@ async fn tmux_backend_waits_for_output_and_reuses_a_finished_session() {
             .await
             .unwrap(),
     );
-    let first = output(tool.wait(session_id.clone()).await.unwrap());
+    let first = output(tool.wait(session_id.clone(), &noop_progress()).await.unwrap());
     assert_eq!(first, "first");
 
     let reused = spawned(
@@ -211,7 +229,7 @@ async fn tmux_backend_waits_for_output_and_reuses_a_finished_session() {
     );
     assert_eq!(reused, session_id);
 
-    let second = output(tool.wait(session_id).await.unwrap());
+    let second = output(tool.wait(session_id, &noop_progress()).await.unwrap());
     assert_eq!(second, "second");
 }
 
@@ -230,7 +248,10 @@ async fn tmux_backend_preserves_shell_state_between_commands() {
         TmuxBashTool::shell_quote(directory)
     );
     let session_id = spawned(tool.run_background(None, command).await.unwrap());
-    assert_eq!(output(tool.wait(session_id.clone()).await.unwrap()), "");
+    assert_eq!(
+        output(tool.wait(session_id.clone(), &noop_progress()).await.unwrap()),
+        ""
+    );
 
     let session_id = spawned(
         tool.run_background(
@@ -240,7 +261,7 @@ async fn tmux_backend_preserves_shell_state_between_commands() {
         .await
         .unwrap(),
     );
-    let state = output(tool.wait(session_id).await.unwrap());
+    let state = output(tool.wait(session_id, &noop_progress()).await.unwrap());
 
     assert_eq!(state, format!("{directory}:preserved"));
 }
@@ -256,13 +277,13 @@ async fn tmux_backend_keeps_historical_output_in_its_log() {
             .await
             .unwrap(),
     );
-    tool.wait(session_id.clone()).await.unwrap();
+    tool.wait(session_id.clone(), &noop_progress()).await.unwrap();
     let session_id = spawned(
         tool.run_background(Some(session_id), "printf second".to_owned())
             .await
             .unwrap(),
     );
-    tool.wait(session_id.clone()).await.unwrap();
+    tool.wait(session_id.clone(), &noop_progress()).await.unwrap();
 
     let BashToolOutput::FilePath { path } = tool.log_path(session_id).await else {
         panic!("expected a log file path");
@@ -291,7 +312,10 @@ async fn tmux_backend_notices_completion_without_an_explicit_wait() {
         .await
         .unwrap();
     assert_eq!(spawned(reused), session_id);
-    assert_eq!(output(tool.wait(session_id).await.unwrap()), "second");
+    assert_eq!(
+        output(tool.wait(session_id, &noop_progress()).await.unwrap()),
+        "second"
+    );
 }
 
 #[tokio::test]
@@ -342,10 +366,13 @@ async fn tmux_backend_sends_literal_input_to_a_running_command() {
         .await
         .unwrap();
 
-    let waited = tokio::time::timeout(Duration::from_secs(2), tool.wait(session_id))
-        .await
-        .expect("the newline should submit the input")
-        .unwrap();
+    let waited = tokio::time::timeout(
+        Duration::from_secs(2),
+        tool.wait(session_id, &noop_progress()),
+    )
+    .await
+    .expect("the newline should submit the input")
+    .unwrap();
     assert!(output(waited).contains("received:hello world"));
 }
 
@@ -413,4 +440,76 @@ async fn cancelling_a_tmux_wait_terminates_its_session() {
         tool.view(session_id).await.unwrap(),
         BashToolOutput::NoBusyCommand
     ));
+}
+
+#[test]
+fn rolling_output_keeps_only_the_fixed_tail_window_and_counts_omitted_lines() {
+    let mut rolling = RollingOutput::new(3);
+    assert!(rolling.snapshot().is_none());
+
+    rolling.push_bytes(b"\x1b[32mline 1\x1b[0m\nline 2\nline 3\nline 4\nline 5\n");
+
+    assert_eq!(
+        rolling.snapshot(),
+        Some(ToolProgress::Output {
+            content: "line 3\nline 4\nline 5".to_owned(),
+            omitted_lines: 2,
+        })
+    );
+}
+
+#[test]
+fn rolling_output_handles_carriage_return_overwrites_and_split_crlf() {
+    let mut rolling = RollingOutput::new(4);
+    rolling.push_bytes(b"step 1\r");
+    rolling.push_bytes(b"\n10%\r50%\r100%");
+
+    assert_eq!(
+        rolling.snapshot(),
+        Some(ToolProgress::Output {
+            content: "step 1\n100%".to_owned(),
+            omitted_lines: 0,
+        })
+    );
+}
+
+#[tokio::test]
+async fn run_blocking_streams_rolling_output_while_running() {
+    use std::sync::{Arc, Mutex};
+
+    let updates: Arc<Mutex<Vec<ToolProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&updates);
+    let reporter = ToolProgressReporter::new(move |update| {
+        recorded.lock().unwrap().push(update);
+    });
+
+    let command = "for i in $(seq 1 12); do echo \"line $i\"; sleep 0.02; done";
+    let result = run_blocking(command.to_owned(), false, &reporter)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        result,
+        BashToolOutput::RanBlocking {
+            exit_code: Some(0),
+            ..
+        }
+    ));
+
+    let updates = updates.lock().unwrap();
+    assert!(
+        updates.len() >= 2,
+        "expected multiple streaming progress updates, got {}",
+        updates.len()
+    );
+    let Some(ToolProgress::Output {
+        content,
+        omitted_lines,
+    }) = updates.last()
+    else {
+        panic!("expected trailing output progress");
+    };
+    assert_eq!(content.lines().count(), STREAM_WINDOW_LINES);
+    assert_eq!(*omitted_lines, 12 - STREAM_WINDOW_LINES);
+    assert!(content.ends_with("line 12"), "content was: {content:?}");
 }

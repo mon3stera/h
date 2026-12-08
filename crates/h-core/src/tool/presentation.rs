@@ -1,10 +1,53 @@
+use std::sync::Arc;
+
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{ToolCall, ToolCallId, ToolCallOutcome, ToolCallResult};
 
+/// Live progress reported by a running tool before it completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolProgress {
+    /// Rolling stdout/stderr tail captured while a command is still running.
+    Output {
+        content: String,
+        omitted_lines: usize,
+    },
+}
+
+/// Callback handle passed into tools that support streaming progress updates.
+///
+/// Updates are dispatched synchronously on the caller's task so dropping a
+/// cancelled tool future immediately stops further running events.
+#[derive(Clone, Default)]
+pub struct ToolProgressReporter {
+    callback: Option<Arc<dyn Fn(ToolProgress) + Send + Sync>>,
+}
+
+impl ToolProgressReporter {
+    pub fn new(callback: impl Fn(ToolProgress) + Send + Sync + 'static) -> Self {
+        Self {
+            callback: Some(Arc::new(callback)),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self { callback: None }
+    }
+
+    pub fn report(&self, update: ToolProgress) {
+        if let Some(callback) = &self.callback {
+            callback(update);
+        }
+    }
+}
+
 pub trait Presenter: Send + Sync {
     fn running(&self, call: &ToolCall) -> Presentation;
+
+    fn progress(&self, call: &ToolCall, _update: &ToolProgress) -> Presentation {
+        self.running(call)
+    }
 
     fn completed(&self, call: &ToolCall, result: &ToolCallResult) -> Presentation;
 }

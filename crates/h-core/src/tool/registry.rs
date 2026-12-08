@@ -145,6 +145,13 @@ impl ToolRegistry {
             .unwrap_or_else(|| DefaultPresenter.running(call))
     }
 
+    pub fn present_progress(&self, call: &ToolCall, update: &ToolProgress) -> Presentation {
+        self.tools
+            .get(call.name())
+            .map(|registered| registered.presenter.progress(call, update))
+            .unwrap_or_else(|| DefaultPresenter.progress(call, update))
+    }
+
     pub fn present_completed(&self, call: &ToolCall, result: &ToolCallResult) -> Presentation {
         self.tools
             .get(call.name())
@@ -167,6 +174,15 @@ impl ToolRegistry {
     }
 
     pub async fn call(&self, call: &ToolCall) -> ToolCallResult {
+        self.call_with_progress(call, ToolProgressReporter::noop())
+            .await
+    }
+
+    pub async fn call_with_progress(
+        &self,
+        call: &ToolCall,
+        progress: ToolProgressReporter,
+    ) -> ToolCallResult {
         let started = Instant::now();
         let span = tracing::info_span!("tool.call", tool_name = call.name());
         let _guard = span.enter();

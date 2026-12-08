@@ -103,6 +103,17 @@ pub trait TypedTool: Send + Sync + 'static {
 
     async fn call(&self, arguments: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>>;
 
+    /// Variant of [`Self::call`] that receives a reporter for live progress
+    /// updates while executing. Tools without incremental output inherit the
+    /// default delegation to [`Self::call`].
+    async fn call_with_progress(
+        &self,
+        arguments: Self::Arguments,
+        _progress: ToolProgressReporter,
+    ) -> anyhow::Result<ToolOutput<Self::Output>> {
+        self.call(arguments).await
+    }
+
     /// Renders the retained summary as a compact replacement for an older
     /// successful result. `None` keeps the original result unchanged.
     fn compact(&self, _summary: &Summary) -> anyhow::Result<Option<String>> {
@@ -129,6 +140,14 @@ pub trait DynTool: Send + Sync {
     fn definition(&self) -> anyhow::Result<ToolDefinition>;
 
     async fn call(&self, arguments: Value) -> anyhow::Result<ToolOutput<Value>>;
+
+    async fn call_with_progress(
+        &self,
+        arguments: Value,
+        _progress: ToolProgressReporter,
+    ) -> anyhow::Result<ToolOutput<Value>> {
+        self.call(arguments).await
+    }
 
     fn compact(&self, summary: &Summary) -> anyhow::Result<Option<String>>;
 
@@ -159,11 +178,28 @@ where
     async fn call(&self, arguments: Value) -> anyhow::Result<ToolOutput<Value>> {
         let arguments = serde_json::from_value::<T::Arguments>(arguments)?;
         let output = TypedTool::call(self, arguments).await?;
-        let (value, summary) = output.into_parts();
+        let (value, summary, images) = output.into_parts();
 
         Ok(ToolOutput {
             value: serde_json::to_value(value)?,
             summary,
+            images,
+        })
+    }
+
+    async fn call_with_progress(
+        &self,
+        arguments: Value,
+        progress: ToolProgressReporter,
+    ) -> anyhow::Result<ToolOutput<Value>> {
+        let arguments = serde_json::from_value::<T::Arguments>(arguments)?;
+        let output = TypedTool::call_with_progress(self, arguments, progress).await?;
+        let (value, summary, images) = output.into_parts();
+
+        Ok(ToolOutput {
+            value: serde_json::to_value(value)?,
+            summary,
+            images,
         })
     }
 

@@ -5,11 +5,12 @@ use serde_json::Value;
 use super::BashToolOutput;
 use crate::tool::{
     DisplayBlock, KeyValueEntry, Presentation, Presenter, ToolCall, ToolCallOutcome,
-    ToolCallResult, ToolCallStatus,
+    ToolCallResult, ToolCallStatus, ToolProgress,
     presentation::{MAX_ERROR_CHARS, MAX_FIELD_CHARS, truncate_chars, value_to_display_block},
 };
 
-const PREVIEW_EDGE_LINES: usize = 2;
+/// Head and tail lines kept for completed command output in verbose mode.
+const VERBOSE_PREVIEW_EDGE_LINES: usize = 20;
 
 pub struct BashPresenter;
 
@@ -244,7 +245,25 @@ impl BashPresenter {
 
 impl Presenter for BashPresenter {
     fn running(&self, call: &ToolCall) -> Presentation {
-        Self::presentation(call, ToolCallStatus::Running, Self::running_blocks(call))
+        let (blocks, detail_blocks) = Self::running_blocks(call);
+        Self::presentation(call, ToolCallStatus::Running, blocks, detail_blocks)
+    }
+
+    fn progress(&self, call: &ToolCall, update: &ToolProgress) -> Presentation {
+        let (mut blocks, detail_blocks) = Self::running_blocks(call);
+
+        match update {
+            ToolProgress::Output {
+                content,
+                omitted_lines,
+            } => {
+                if let Some(block) = Self::streaming_block(content, *omitted_lines) {
+                    blocks.push(block);
+                }
+            }
+        }
+
+        Self::presentation(call, ToolCallStatus::Running, blocks, detail_blocks)
     }
 
     fn completed(&self, call: &ToolCall, result: &ToolCallResult) -> Presentation {
