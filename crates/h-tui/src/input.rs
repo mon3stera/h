@@ -54,9 +54,10 @@ struct Attachment {
 /// The prompt box.
 ///
 /// A bare Enter inserts a newline; submitting takes a modified one. Ctrl+Enter
-/// reaches us only over the kitty keyboard protocol — without it, terminals send
-/// a plain carriage return for it, indistinguishable from Enter. Alt+Enter
-/// arrives as an ESC-prefixed return, which nearly every terminal sends.
+/// and Cmd+Enter (`SUPER`/`META`) reach us over the kitty keyboard protocol —
+/// without it, terminals send a plain carriage return for them,
+/// indistinguishable from Enter. Alt+Enter arrives as an ESC-prefixed return,
+/// which nearly every terminal sends.
 pub struct Input {
     area: TextArea<'static>,
     images: Vec<Attachment>,
@@ -111,9 +112,12 @@ impl Input {
         }
 
         if key.code == KeyCode::Enter
-            && key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::META,
+            )
         {
             return self.take();
         }

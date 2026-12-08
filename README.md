@@ -194,8 +194,9 @@ h --resume <SESSION_ID>
 
 Inside the TUI:
 
-- `Alt+Enter` submits the prompt; `Ctrl+Enter` also works in terminals that
-  support an enhanced keyboard protocol. Plain Enter inserts a newline.
+- `Alt+Enter` submits the prompt; `Ctrl+Enter` and `Cmd+Enter` also work in
+  terminals that support the Kitty keyboard enhancement protocol. Plain Enter
+  inserts a newline.
 - Paste an image with `Ctrl+V`. Attached images appear below the prompt as
   thumbnails with `[Image N ×]` labels and can be removed with their `×` button
   or with Backspace while the text is empty. Kitty, Sixel, and iTerm2 graphics

@@ -100,6 +100,19 @@ fn submitting_clears_the_box() {
 }
 
 #[test]
+fn command_enter_submits_the_prompt() {
+    for modifier in [KeyModifiers::SUPER, KeyModifiers::META] {
+        let mut input = Input::default();
+        type_text(&mut input, "hello");
+
+        let submitted = input
+            .handle_key(KeyEvent::new(KeyCode::Enter, modifier))
+            .expect("Cmd+Enter should submit");
+        assert_eq!(submitted.text(), "hello");
+    }
+}
+
+#[test]
 fn a_blank_box_submits_nothing() {
     let mut input = Input::default();
 
