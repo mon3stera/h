@@ -181,8 +181,7 @@ where
         let count = contributions.len();
 
         for contribution in contributions {
-            self.tool_registry_mut()
-                .register_boxed_with_presenter(contribution.tool, contribution.presenter);
+            self.tool_registry_mut().register_contribution(contribution);
         }
 
         count
@@ -270,39 +269,17 @@ where
 
             match command {
                 AgentCommand::Prompt(prompt) => {
-                    let cancellation = CancellationToken::new();
-                    let result = {
-                        let turn = self.continue_turn_with_persistence(
-                            prompt,
-                            cancellation.clone(),
-                            self.archive_enabled,
-                        );
-                        tokio::pin!(turn);
-
-                        loop {
-                            tokio::select! {
-                                result = &mut turn => break result,
-                                command = commands.recv(), if accepting => match command {
-                                    Some(AgentCommand::Cancel) => cancellation.cancel(),
-                                    Some(command) => queued.push_back(command),
-                                    None => {
-                                        accepting = false;
-                                        queued.clear();
-                                        cancellation.cancel();
-                                    }
-                                }
-                            }
-                        }
-                    };
-
-                    if let Err(error) = result {
-                        tracing::error!(
-                            event = "agent.worker.failed",
-                            operation = "continue_turn",
-                            error_class = "agent_turn_error",
-                            error = error.to_string(),
-                        );
-                    }
+                    self.run_prompt_turn(prompt, &mut commands, &mut queued, &mut accepting)
+                        .await;
+                }
+                AgentCommand::SystemWakeup(text) => {
+                    self.run_prompt_turn(
+                        UserInput::from(text),
+                        &mut commands,
+                        &mut queued,
+                        &mut accepting,
+                    )
+                    .await;
                 }
                 AgentCommand::Run(command) => {
                     let _ = self.run_command(command).await;
@@ -328,5 +305,47 @@ where
         }
 
         tracing::info!(event = "agent.worker.closed");
+    }
+
+    async fn run_prompt_turn(
+        &mut self,
+        prompt: crate::input::UserInput,
+        commands: &mut Receiver<AgentCommand>,
+        queued: &mut VecDeque<AgentCommand>,
+        accepting: &mut bool,
+    ) {
+        let cancellation = CancellationToken::new();
+        let result = {
+            let turn = self.continue_turn_with_persistence(
+                prompt,
+                cancellation.clone(),
+                self.archive_enabled,
+            );
+            tokio::pin!(turn);
+
+            loop {
+                tokio::select! {
+                    result = &mut turn => break result,
+                    command = commands.recv(), if *accepting => match command {
+                        Some(AgentCommand::Cancel) => cancellation.cancel(),
+                        Some(command) => queued.push_back(command),
+                        None => {
+                            *accepting = false;
+                            queued.clear();
+                            cancellation.cancel();
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Err(error) = result {
+            tracing::error!(
+                event = "agent.worker.failed",
+                operation = "continue_turn",
+                error_class = "agent_turn_error",
+                error = error.to_string(),
+            );
+        }
     }
 }

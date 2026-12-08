@@ -8,7 +8,8 @@ use h_core::{
     headless::{HeadlessPlugin, HeadlessResult},
     interaction::{Bridge, Request},
     loop_plugin::{
-        AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
+        AgentLoopPlugin, LoopBootstrap, LoopCommandSender, LoopCommands, LoopParams, LoopStart,
+        SessionInfo,
     },
     model::{
         LlmService, ModelLlmRuntime,
@@ -335,6 +336,7 @@ async fn build_tool_kernel(
             magic_context_config,
         )),
         root.register(h_mcp::McpPlugin),
+        root.register(h_subagent::SubagentPlugin),
     ];
 
     if default_prompts {
@@ -444,6 +446,8 @@ pub(crate) async fn build_session(
 
     let root = kernel.root_ctx();
 
+    root.provide(Arc::new(LoopCommandSender::from_sender(&command_tx)))
+        .await;
     root.provide(Arc::new(LoopCommands(Arc::new(tokio::sync::Mutex::new(
         Some(command_rx),
     )))))

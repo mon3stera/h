@@ -213,6 +213,17 @@ pub trait LlmRuntime: Send + Sync + 'static {
         prompt: String,
         max_requests: usize,
     ) -> anyhow::Result<String>;
+
+    /// Spawns a standalone [`Model`] instance without built-in server tools for
+    /// a subagent or auxiliary worker.
+    ///
+    /// `model_override` accepts:
+    /// - `None` or `Some("inherit")`: clone of the primary model
+    /// - `Some("aux")`: the configured auxiliary/compact model (or primary)
+    /// - `Some("<name>")`: explicit model name on the same upstream
+    fn spawn_model(&self, _model_override: Option<&str>) -> anyhow::Result<Box<dyn Model>> {
+        anyhow::bail!("the current LLM runtime does not support spawning standalone models")
+    }
 }
 
 /// Chorda service wrapper around [`LlmRuntime`].
@@ -308,6 +319,24 @@ impl<M: Model> LlmRuntime for ModelLlmRuntime<M> {
         }
 
         Ok(final_text)
+    }
+
+    fn spawn_model(&self, model_override: Option<&str>) -> anyhow::Result<Box<dyn Model>> {
+        let resolved = match model_override.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("inherit") => None,
+            Some("aux") => self.default_aux_model.as_deref(),
+            Some(explicit) => Some(explicit),
+        };
+
+        let model = if let Some(name) = resolved.filter(|&name| name != self.model.name()) {
+            self.model.with_model(name)?
+        } else {
+            self.model.without_builtin_tools()?
+        };
+
+        model.ok_or_else(|| {
+            anyhow::anyhow!("the current model does not support spawning standalone subagent models")
+        })
     }
 }
 

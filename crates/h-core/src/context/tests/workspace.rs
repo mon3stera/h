@@ -27,14 +27,8 @@ fn harness_prompt_describes_tool_and_subagent_strategy() {
                 && prompt.contains("does not save omitted content")
                 && prompt.contains("set `brief` to true")
                 && prompt.contains("Failed commands still return their output")
-                && prompt.contains("run the current h executable in headless mode")
+                && prompt.contains("native `subagent_*` tools are available")
                 && prompt.contains("`--instruction <instruction>` and `-p <prompt>`")
-                && prompt.contains("define the subagent's focused role and constraints")
-                && prompt.contains("run independent subagents in parallel when useful")
-                && prompt.contains("strictly depends on a subagent's result")
-                && prompt.contains("run it through Bash with `run_blocking`")
-                && prompt.contains("prefer Bash `run_background`")
-                && prompt.contains("collect the result before it is needed")
                 && prompt.contains(r#"provided only as data, is "/opt/h/bin/h"."#)
     ));
 }

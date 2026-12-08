@@ -1,0 +1,918 @@
+//! Stateful background Actor manager for depth-1 subagents.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use chorda::Ctx;
+use h_core::{
+    agent::Agent,
+    config::ReasoningEffort,
+    event::{AgentCommand, AgentViewEvent, SubagentRunState, SubagentView},
+    loop_plugin::{LoopCommandSender, ViewEvents},
+    model::{LlmService, Model},
+    tool::ToolCatalog,
+};
+use parking_lot::Mutex;
+use serde::Serialize;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+
+/// Tools that may never be delegated to a child agent:
+/// - `ask`: would contend for terminal user input focus
+/// - `subagent_*`: enforces strict `depth = 1` (no recursive spawning)
+/// - `tool_expand`: child agents receive their exact allowlist directly
+pub const NON_DELEGATABLE_TOOLS: &[&str] = &["ask", "subagent_*", "tool_expand"];
+
+pub const DEFAULT_SUBAGENT_TOOLS: &[&str] = &["read_file", "grep"];
+const MAX_RECENT_ACTIVITY: usize = 6;
+const MAX_DETAIL_CHARS: usize = 72;
+const MAX_OUTPUT_SNIPPET_CHARS: usize = 12_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitMode {
+    Any,
+    All,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SubagentSnapshot {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<String>,
+    pub tools: Vec<String>,
+    pub state: SubagentRunState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub steps: usize,
+    pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_activity: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WaitOutcome {
+    pub reason: &'static str,
+    pub timed_out: bool,
+    pub has_error: bool,
+    pub agents: Vec<SubagentSnapshot>,
+}
+
+pub struct SpawnSpec {
+    pub name: String,
+    pub prompt: String,
+    pub tools: Option<Vec<String>>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub max_requests: Option<usize>,
+}
+
+enum ActorCmd {
+    RunPrompt(String),
+}
+
+struct PendingNotification {
+    id: String,
+    name: String,
+    model: String,
+    thinking_effort: Option<String>,
+    state: SubagentRunState,
+    summary: String,
+}
+
+struct SubagentEntry {
+    id: String,
+    name: String,
+    model: String,
+    thinking_effort: Option<String>,
+    tools: Vec<String>,
+    state: SubagentRunState,
+    detail: Option<String>,
+    steps: usize,
+    accumulated_tokens: usize,
+    current_turn_tokens: usize,
+    recent_activity: VecDeque<String>,
+    last_output: Option<String>,
+    last_error: Option<String>,
+    cmd_tx: mpsc::Sender<ActorCmd>,
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl SubagentEntry {
+    fn to_view(&self) -> SubagentView {
+        SubagentView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            model: self.model.clone(),
+            thinking_effort: self.thinking_effort.clone(),
+            state: self.state,
+            detail: self.detail.clone(),
+        }
+    }
+
+    fn to_snapshot(&self) -> SubagentSnapshot {
+        SubagentSnapshot {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            model: self.model.clone(),
+            thinking_effort: self.thinking_effort.clone(),
+            tools: self.tools.clone(),
+            state: self.state,
+            detail: self.detail.clone(),
+            steps: self.steps,
+            total_tokens: self
+                .accumulated_tokens
+                .saturating_add(self.current_turn_tokens),
+            recent_activity: self.recent_activity.iter().cloned().collect(),
+            last_output: self.last_output.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn push_activity(&mut self, item: String) {
+        if self.recent_activity.len() >= MAX_RECENT_ACTIVITY {
+            self.recent_activity.pop_front();
+        }
+        self.recent_activity.push_back(item);
+    }
+}
+
+#[derive(Default)]
+struct ManagerState {
+    next_id: u64,
+    order: Vec<String>,
+    agents: HashMap<String, SubagentEntry>,
+    pending_notifications: Vec<PendingNotification>,
+}
+
+pub struct SubagentManager {
+    catalog: ToolCatalog,
+    llm: LlmService,
+    ctx: Ctx,
+    main_turn_active: AtomicBool,
+    state: Mutex<ManagerState>,
+    changed_tx: watch::Sender<u64>,
+}
+
+#[derive(Clone)]
+pub struct SubagentManagerService(pub Arc<SubagentManager>);
+
+impl SubagentManager {
+    pub fn new(catalog: ToolCatalog, llm: LlmService, ctx: Ctx) -> Arc<Self> {
+        let (changed_tx, _) = watch::channel(0_u64);
+        Arc::new(Self {
+            catalog,
+            llm,
+            ctx,
+            main_turn_active: AtomicBool::new(false),
+            state: Mutex::new(ManagerState::default()),
+            changed_tx,
+        })
+    }
+
+    pub fn delegatable_catalog(&self) -> Vec<(String, String)> {
+        self.catalog.delegatable_catalog(NON_DELEGATABLE_TOOLS)
+    }
+
+    pub fn set_main_turn_active(&self, active: bool) {
+        self.main_turn_active.store(active, Ordering::SeqCst);
+        if !active {
+            self.maybe_wake_main_agent();
+        }
+    }
+
+    /// Spawns a stateful depth-1 subagent actor in the background and returns
+    /// its initial snapshot immediately.
+    pub fn spawn(self: &Arc<Self>, spec: SpawnSpec) -> anyhow::Result<SubagentSnapshot> {
+        let name = spec.name.trim().to_owned();
+        anyhow::ensure!(!name.is_empty(), "subagent name must not be empty");
+        let prompt = spec.prompt.trim().to_owned();
+        anyhow::ensure!(!prompt.is_empty(), "subagent prompt must not be empty");
+
+        let requested_tools: Vec<String> = match spec.tools {
+            Some(list) => list,
+            None => DEFAULT_SUBAGENT_TOOLS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        };
+        let tool_sink = self
+            .catalog
+            .subset(&requested_tools, NON_DELEGATABLE_TOOLS)?;
+
+        let model = self.llm.0.spawn_model(spec.model.as_deref())?;
+        if let Some(effort) = spec.reasoning_effort {
+            model.set_thinking_effort(effort)?;
+        }
+
+        let model_name = model.name().to_owned();
+        let thinking_effort = model.thinking_effort().map(str::to_owned);
+        let max_requests = match spec.max_requests {
+            Some(0) => anyhow::bail!("`max_requests` must be greater than 0 when specified"),
+            other => other,
+        };
+
+        let granted_names: Vec<String> = requested_tools
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ActorCmd>(16);
+        let cancel = CancellationToken::new();
+
+        // Pre-queue the initial prompt before spawning the actor task.
+        cmd_tx
+            .try_send(ActorCmd::RunPrompt(prompt))
+            .map_err(|_| anyhow::anyhow!("failed to enqueue initial subagent prompt"))?;
+
+        // Insert the entry into `guard.agents` BEFORE releasing the lock so
+        // even an instantaneously finishing actor cannot observe a missing id.
+        let snapshot = {
+            let mut guard = self.state.lock();
+            guard.next_id += 1;
+            let id = format!("sa_{}", guard.next_id);
+
+            let system_prompt = build_subagent_system_prompt(&name, &granted_names);
+            let manager = Arc::clone(self);
+            let actor_id = id.clone();
+            let actor_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                run_actor(
+                    manager,
+                    actor_id,
+                    model,
+                    tool_sink,
+                    system_prompt,
+                    max_requests,
+                    cmd_rx,
+                    actor_cancel,
+                )
+                .await;
+            });
+
+            let entry = SubagentEntry {
+                id: id.clone(),
+                name,
+                model: model_name,
+                thinking_effort,
+                tools: granted_names,
+                state: SubagentRunState::Running,
+                detail: Some("starting...".to_owned()),
+                steps: 0,
+                accumulated_tokens: 0,
+                current_turn_tokens: 0,
+                recent_activity: VecDeque::new(),
+                last_output: None,
+                last_error: None,
+                cmd_tx,
+                cancel,
+                task,
+            };
+            let snap = entry.to_snapshot();
+            guard.order.push(id.clone());
+            guard.agents.insert(id, entry);
+            snap
+        };
+
+        self.notify_change();
+        Ok(snapshot)
+    }
+
+    pub fn status(&self, id: Option<&str>) -> anyhow::Result<Vec<SubagentSnapshot>> {
+        let guard = self.state.lock();
+        if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            let entry = guard
+                .agents
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("unknown subagent id {id:?}"))?;
+            return Ok(vec![entry.to_snapshot()]);
+        }
+
+        Ok(guard
+            .order
+            .iter()
+            .filter_map(|id| guard.agents.get(id).map(SubagentEntry::to_snapshot))
+            .collect())
+    }
+
+    /// Sends a follow-up prompt to an existing non-running subagent actor,
+    /// resuming its preserved conversation context in the background.
+    pub async fn send(&self, id: &str, message: String) -> anyhow::Result<SubagentSnapshot> {
+        let id = id.trim();
+        anyhow::ensure!(!id.is_empty(), "subagent id must not be empty");
+        let message = message.trim().to_owned();
+        anyhow::ensure!(!message.is_empty(), "message must not be empty");
+
+        let (cmd_tx, snapshot, prev_error) = {
+            let mut guard = self.state.lock();
+            let entry = guard
+                .agents
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("unknown subagent id {id:?}"))?;
+            anyhow::ensure!(
+                entry.state != SubagentRunState::Running,
+                "subagent {id:?} ({}) is currently running; wait for it or inspect its status first",
+                entry.name
+            );
+            anyhow::ensure!(
+                entry.state != SubagentRunState::Cancelled,
+                "subagent {id:?} ({}) was cancelled and cannot be resumed",
+                entry.name
+            );
+            anyhow::ensure!(
+                !entry.cmd_tx.is_closed(),
+                "subagent {id:?} ({}) actor has already exited and cannot accept new messages",
+                entry.name
+            );
+            let prev_error = entry.last_error.clone();
+            entry.state = SubagentRunState::Running;
+            entry.detail = Some("resuming...".to_owned());
+            entry.last_error = None;
+            (entry.cmd_tx.clone(), entry.to_snapshot(), prev_error)
+        };
+
+        self.notify_change();
+
+        if cmd_tx.send(ActorCmd::RunPrompt(message)).await.is_err() {
+            let reason = prev_error
+                .unwrap_or_else(|| format!("subagent {id:?} actor has already exited"));
+            {
+                let mut guard = self.state.lock();
+                if let Some(entry) = guard.agents.get_mut(id)
+                    && entry.state == SubagentRunState::Running
+                {
+                    entry.state = SubagentRunState::Error;
+                    entry.detail = Some(truncate_chars(&reason, MAX_DETAIL_CHARS));
+                    entry.last_error = Some(reason.clone());
+                }
+            }
+            self.notify_change();
+            anyhow::bail!("{reason}");
+        }
+
+        Ok(snapshot)
+    }
+
+    /// Waits for the targeted (or all currently tracked) subagents to settle.
+    /// Returns immediately if ANY watched subagent enters `Error` (even in
+    /// `WaitMode::All`) so the main agent can react right away.
+    pub async fn wait(
+        &self,
+        ids: Option<Vec<String>>,
+        mode: WaitMode,
+        timeout: Duration,
+    ) -> anyhow::Result<WaitOutcome> {
+        let target_ids: Vec<String> = {
+            let guard = self.state.lock();
+            let trimmed: Vec<String> = ids
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !trimmed.is_empty() {
+                for id in &trimmed {
+                    anyhow::ensure!(
+                        guard.agents.contains_key(id),
+                        "unknown subagent id {id:?}"
+                    );
+                }
+                trimmed
+            } else {
+                guard.order.clone()
+            }
+        };
+
+        if target_ids.is_empty() {
+            return Ok(WaitOutcome {
+                reason: "no_subagents",
+                timed_out: false,
+                has_error: false,
+                agents: Vec::new(),
+            });
+        }
+
+        let mut rx = self.changed_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            if let Some(outcome) = self.evaluate_wait(&target_ids, mode) {
+                self.acknowledge_notifications(&target_ids);
+                return Ok(outcome);
+            }
+
+            let wait_res = tokio::time::timeout_at(deadline, rx.changed()).await;
+            match wait_res {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => {
+                    let snapshots = self.snapshots_for(&target_ids);
+                    let has_error = snapshots.iter().any(|s| s.state == SubagentRunState::Error);
+                    return Ok(WaitOutcome {
+                        reason: "timeout",
+                        timed_out: true,
+                        has_error,
+                        agents: snapshots,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Cancels and removes one subagent (`id`) or all subagents (`"all"`).
+    pub fn kill(&self, target: &str) -> anyhow::Result<Vec<String>> {
+        let target = target.trim();
+        anyhow::ensure!(!target.is_empty(), "subagent id must not be empty");
+        let mut killed = Vec::new();
+        {
+            let mut guard = self.state.lock();
+            if target == "all" {
+                for id in std::mem::take(&mut guard.order) {
+                    if let Some(entry) = guard.agents.remove(&id) {
+                        entry.cancel.cancel();
+                        entry.task.abort();
+                        killed.push(id);
+                    }
+                }
+                guard.pending_notifications.clear();
+            } else {
+                let entry = guard
+                    .agents
+                    .remove(target)
+                    .ok_or_else(|| anyhow::anyhow!("unknown subagent id {target:?}"))?;
+                guard.order.retain(|id| id != target);
+                guard.pending_notifications.retain(|n| n.id != target);
+                entry.cancel.cancel();
+                entry.task.abort();
+                killed.push(target.to_owned());
+            }
+        }
+
+        self.notify_change();
+        Ok(killed)
+    }
+
+    /// Cancels and clears every subagent (called on `/clear` and session exit).
+    pub fn clear_all(&self) {
+        let _ = self.kill("all");
+    }
+
+    /// Drains any undelivered completion/error notifications formatted as one
+    /// concise XML block for injection before the main agent's next request.
+    pub fn drain_notification_block(&self) -> Option<String> {
+        let notes = self.drain_notifications();
+        if notes.is_empty() {
+            return None;
+        }
+        Some(format_notifications(&notes))
+    }
+
+    fn drain_notifications(&self) -> Vec<PendingNotification> {
+        let mut guard = self.state.lock();
+        std::mem::take(&mut guard.pending_notifications)
+    }
+
+    fn restore_notifications(&self, notes: Vec<PendingNotification>) {
+        if notes.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock();
+        let existing = std::mem::take(&mut guard.pending_notifications);
+        for note in notes {
+            let still_tracked = guard.agents.contains_key(&note.id);
+            let superseded = existing.iter().any(|e| e.id == note.id);
+            if still_tracked && !superseded {
+                guard.pending_notifications.push(note);
+            }
+        }
+        guard.pending_notifications.extend(existing);
+    }
+
+    pub fn current_views(&self) -> Vec<SubagentView> {
+        let guard = self.state.lock();
+        guard
+            .order
+            .iter()
+            .filter_map(|id| guard.agents.get(id).map(SubagentEntry::to_view))
+            .collect()
+    }
+
+    fn evaluate_wait(&self, target_ids: &[String], mode: WaitMode) -> Option<WaitOutcome> {
+        let snapshots = self.snapshots_for(target_ids);
+        let has_error = snapshots.iter().any(|s| s.state == SubagentRunState::Error);
+        if has_error {
+            return Some(WaitOutcome {
+                reason: "error_detected",
+                timed_out: false,
+                has_error: true,
+                agents: snapshots,
+            });
+        }
+
+        let any_settled = snapshots
+            .iter()
+            .any(|s| s.state != SubagentRunState::Running);
+        let all_settled = snapshots
+            .iter()
+            .all(|s| s.state != SubagentRunState::Running);
+
+        match mode {
+            WaitMode::Any if any_settled => Some(WaitOutcome {
+                reason: "settled",
+                timed_out: false,
+                has_error: false,
+                agents: snapshots,
+            }),
+            WaitMode::All if all_settled => Some(WaitOutcome {
+                reason: "all_settled",
+                timed_out: false,
+                has_error: false,
+                agents: snapshots,
+            }),
+            _ => None,
+        }
+    }
+
+    fn snapshots_for(&self, target_ids: &[String]) -> Vec<SubagentSnapshot> {
+        let guard = self.state.lock();
+        target_ids
+            .iter()
+            .filter_map(|id| guard.agents.get(id).map(SubagentEntry::to_snapshot))
+            .collect()
+    }
+
+    fn acknowledge_notifications(&self, target_ids: &[String]) {
+        let mut guard = self.state.lock();
+        guard
+            .pending_notifications
+            .retain(|n| !target_ids.iter().any(|id| id == &n.id));
+    }
+
+    fn notify_change(&self) {
+        let next = self.changed_tx.borrow().wrapping_add(1);
+        let _ = self.changed_tx.send(next);
+        self.broadcast_views();
+    }
+
+    fn broadcast_views(&self) {
+        if let Some(view_events) = self.ctx.get::<ViewEvents>() {
+            view_events.broadcast(AgentViewEvent::Subagents(self.current_views()));
+        }
+    }
+
+    fn record_tool_progress(&self, id: &str, detail: String, increment_step: bool) {
+        {
+            let mut guard = self.state.lock();
+            if let Some(entry) = guard.agents.get_mut(id) {
+                if increment_step {
+                    entry.steps += 1;
+                }
+                entry.detail = Some(truncate_chars(&detail, MAX_DETAIL_CHARS));
+                entry.push_activity(detail);
+            }
+        }
+        self.notify_change();
+    }
+
+    fn record_tokens(&self, id: &str, turn_tokens: usize) {
+        let mut guard = self.state.lock();
+        if let Some(entry) = guard.agents.get_mut(id) {
+            entry.current_turn_tokens = entry.current_turn_tokens.max(turn_tokens);
+        }
+    }
+
+    fn finish_turn(
+        &self,
+        id: &str,
+        state: SubagentRunState,
+        output: Option<String>,
+        error: Option<String>,
+    ) {
+        {
+            let mut guard = self.state.lock();
+            let Some(entry) = guard.agents.get_mut(id) else {
+                tracing::debug!(event = "subagent.finish_turn.unknown_id", id);
+                return;
+            };
+            entry.accumulated_tokens = entry
+                .accumulated_tokens
+                .saturating_add(entry.current_turn_tokens);
+            entry.current_turn_tokens = 0;
+            entry.state = state;
+            match state {
+                SubagentRunState::Error => {
+                    let msg = error.unwrap_or_else(|| "subagent failed".to_owned());
+                    entry.detail = Some(truncate_chars(&msg, MAX_DETAIL_CHARS));
+                    entry.last_error = Some(msg.clone());
+                    entry.push_activity(format!("ERROR: {}", truncate_chars(&msg, 120)));
+                    let note = PendingNotification {
+                        id: entry.id.clone(),
+                        name: entry.name.clone(),
+                        model: entry.model.clone(),
+                        thinking_effort: entry.thinking_effort.clone(),
+                        state,
+                        summary: msg,
+                    };
+                    guard.pending_notifications.retain(|n| n.id != id);
+                    guard.pending_notifications.push(note);
+                }
+                SubagentRunState::Idle | SubagentRunState::Completed => {
+                    entry.detail = None;
+                    let text = output.unwrap_or_default();
+                    let clipped = truncate_chars(&text, MAX_OUTPUT_SNIPPET_CHARS);
+                    entry.last_output = Some(clipped.clone());
+                    entry.last_error = None;
+                    let note = PendingNotification {
+                        id: entry.id.clone(),
+                        name: entry.name.clone(),
+                        model: entry.model.clone(),
+                        thinking_effort: entry.thinking_effort.clone(),
+                        state: SubagentRunState::Idle,
+                        summary: truncate_chars(&clipped, 2_000),
+                    };
+                    guard.pending_notifications.retain(|n| n.id != id);
+                    guard.pending_notifications.push(note);
+                }
+                SubagentRunState::Cancelled => {
+                    entry.detail = Some("cancelled".to_owned());
+                }
+                SubagentRunState::Running => {}
+            }
+        }
+
+        self.notify_change();
+        self.maybe_wake_main_agent();
+    }
+
+    fn maybe_wake_main_agent(&self) {
+        if self.main_turn_active.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(sender) = self.ctx.get::<LoopCommandSender>() else {
+            return;
+        };
+        let notes = self.drain_notifications();
+        if notes.is_empty() {
+            return;
+        }
+        let block = format_notifications(&notes);
+        if let Err(error) = sender.try_send(AgentCommand::SystemWakeup(block)) {
+            tracing::warn!(
+                event = "subagent.wakeup.failed",
+                error = error.to_string(),
+            );
+            // Put undelivered notifications back so they are not lost and can
+            // still be injected before the next request or wakeup.
+            self.restore_notifications(notes);
+        }
+    }
+}
+
+/// Ensures an unwinding panic inside a subagent actor never leaves its entry
+/// stuck in `Running` silently.
+struct ActorPanicGuard {
+    manager: Arc<SubagentManager>,
+    id: String,
+    disarmed: bool,
+}
+
+impl ActorPanicGuard {
+    fn new(manager: Arc<SubagentManager>, id: String) -> Self {
+        Self {
+            manager,
+            id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ActorPanicGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let stuck_running = {
+            let guard = self.manager.state.lock();
+            guard
+                .agents
+                .get(&self.id)
+                .is_some_and(|e| e.state == SubagentRunState::Running)
+        };
+        if stuck_running {
+            tracing::error!(event = "subagent.actor.panicked", id = %self.id);
+            self.manager.finish_turn(
+                &self.id,
+                SubagentRunState::Error,
+                None,
+                Some("subagent task terminated unexpectedly (panicked)".to_owned()),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_actor(
+    manager: Arc<SubagentManager>,
+    id: String,
+    model: Box<dyn Model>,
+    tool_sink: h_core::tool::ToolSink,
+    system_prompt: String,
+    max_requests: Option<usize>,
+    mut cmd_rx: mpsc::Receiver<ActorCmd>,
+    cancel: CancellationToken,
+) {
+    let mut panic_guard = ActorPanicGuard::new(Arc::clone(&manager), id.clone());
+
+    let mut agent = Agent::new(model);
+    agent
+        .with_archiving(false)
+        .with_system_prompt(system_prompt);
+    if let Some(limit) = max_requests {
+        agent.with_max_requests(limit);
+    }
+    agent.adopt_tools(&tool_sink);
+
+    if let Err(error) = agent.initialize() {
+        manager.finish_turn(
+            &id,
+            SubagentRunState::Error,
+            None,
+            Some(format!("failed to initialize subagent: {error}")),
+        );
+        panic_guard.disarm();
+        return;
+    }
+
+    loop {
+        let cmd = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            cmd = cmd_rx.recv() => match cmd {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
+
+        let ActorCmd::RunPrompt(prompt) = cmd;
+        let mut events = agent.subscribe_view();
+
+        let collector_mgr = Arc::clone(&manager);
+        let collector_id = id.clone();
+        let collector = tokio::spawn(async move {
+            let mut current_text = String::new();
+            let mut final_text = String::new();
+            let mut turn_error: Option<String> = None;
+            let mut completed_ok = false;
+
+            while let Some(event) = events.recv().await {
+                match event {
+                    AgentViewEvent::TextDelta(delta) => current_text.push_str(&delta),
+                    AgentViewEvent::Completed => {
+                        if !current_text.is_empty() {
+                            final_text = std::mem::take(&mut current_text);
+                        }
+                    }
+                    AgentViewEvent::Tool(pres) => {
+                        let target = pres.target.as_deref().unwrap_or("");
+                        let detail = if target.is_empty() {
+                            pres.name.clone()
+                        } else {
+                            format!("{}({})", pres.name, target)
+                        };
+                        let is_running =
+                            matches!(pres.status, h_core::tool::ToolCallStatus::Running);
+                        collector_mgr.record_tool_progress(&collector_id, detail, is_running);
+                    }
+                    AgentViewEvent::TokenUsage {
+                        turn: Some(tokens), ..
+                    } => {
+                        collector_mgr.record_tokens(&collector_id, tokens);
+                    }
+                    AgentViewEvent::Err(err) => {
+                        turn_error = Some(err);
+                    }
+                    AgentViewEvent::TurnFinished { completed, error } => {
+                        completed_ok = completed;
+                        if error.is_some() {
+                            turn_error = error;
+                        }
+                        if !current_text.is_empty() && final_text.is_empty() {
+                            final_text = std::mem::take(&mut current_text);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            (final_text, completed_ok, turn_error)
+        });
+
+        let turn_result = agent.continue_turn(prompt, cancel.child_token()).await;
+        let collected = collector.await.unwrap_or_else(|_| (String::new(), false, None));
+
+        if cancel.is_cancelled() {
+            manager.finish_turn(&id, SubagentRunState::Cancelled, None, None);
+            break;
+        }
+
+        match turn_result {
+            Ok(()) => {
+                let (final_text, completed_ok, turn_error) = collected;
+                if let Some(err) = turn_error {
+                    manager.finish_turn(&id, SubagentRunState::Error, None, Some(err));
+                } else if !completed_ok && final_text.trim().is_empty() {
+                    let msg = match max_requests {
+                        Some(limit) => format!(
+                            "subagent stopped without a final answer (max_requests={limit})"
+                        ),
+                        None => "subagent stopped without a final answer".to_owned(),
+                    };
+                    manager.finish_turn(&id, SubagentRunState::Error, None, Some(msg));
+                } else {
+                    manager.finish_turn(&id, SubagentRunState::Idle, Some(final_text), None);
+                }
+            }
+            Err(error) => {
+                manager.finish_turn(
+                    &id,
+                    SubagentRunState::Error,
+                    None,
+                    Some(error.to_string()),
+                );
+            }
+        }
+    }
+
+    panic_guard.disarm();
+}
+
+fn build_subagent_system_prompt(name: &str, tools: &[String]) -> String {
+    let tool_list = if tools.is_empty() {
+        "(none — pure reasoning)".to_owned()
+    } else {
+        tools.join(", ")
+    };
+    format!(
+        "You are subagent `{name}`, a focused worker spawned by the primary coding agent.\n\
+         Your job is to execute the assigned task thoroughly within your isolated context and report back a concise, evidence-backed summary (file paths, symbols, findings, or changes made).\n\
+         Granted tools: {tool_list}.\n\
+         Rules:\n\
+         - Stay strictly within the assigned task scope.\n\
+         - Do not ask the user interactive questions; if blocked or missing a tool, state clearly what blocked you in your final response.\n\
+         - Be concise and structured in your final answer so the primary agent can act immediately."
+    )
+}
+
+fn format_notifications(notes: &[PendingNotification]) -> String {
+    let mut out = String::from("<subagent_notifications>\n");
+    for note in notes {
+        let model_label = match &note.thinking_effort {
+            Some(effort) => format!("{} · {}", note.model, effort),
+            None => note.model.clone(),
+        };
+        let state_str = match note.state {
+            SubagentRunState::Running => "running",
+            SubagentRunState::Idle => "idle",
+            SubagentRunState::Completed => "completed",
+            SubagentRunState::Error => "error",
+            SubagentRunState::Cancelled => "cancelled",
+        };
+        out.push_str(&format!(
+            "  <subagent id=\"{}\" name=\"{}\" model=\"{}\" state=\"{}\">\n{}\n  </subagent>\n",
+            note.id, note.name, model_label, state_str, note.summary
+        ));
+    }
+    out.push_str("</subagent_notifications>");
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let clean = text.replace(['\r', '\n'], " ");
+    let mut chars = clean.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}

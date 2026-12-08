@@ -34,6 +34,29 @@ use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 /// sender; the plugin takes the receiver out when the loop starts.
 pub struct LoopCommands(pub Arc<tokio::sync::Mutex<Option<mpsc::Receiver<AgentCommand>>>>);
 
+/// Weak sender handle to the main agent's command channel, published as an
+/// optional chorda service so background plugins (e.g. subagents) can wake an
+/// idle main agent with [`AgentCommand::SystemWakeup`] without keeping the
+/// command channel open past frontend shutdown.
+#[derive(Clone)]
+pub struct LoopCommandSender(pub mpsc::WeakSender<AgentCommand>);
+
+impl LoopCommandSender {
+    pub fn from_sender(sender: &mpsc::Sender<AgentCommand>) -> Self {
+        Self(sender.downgrade())
+    }
+
+    pub fn try_send(
+        &self,
+        command: AgentCommand,
+    ) -> Result<(), mpsc::error::TrySendError<AgentCommand>> {
+        match self.0.upgrade() {
+            Some(tx) => tx.try_send(command),
+            None => Err(mpsc::error::TrySendError::Closed(command)),
+        }
+    }
+}
+
 /// The start signal. The loop initializes and runs only after the host fires
 /// it, so the host can subscribe to the view events first and miss nothing.
 /// If the host drops the sender instead, the session is abandoned and the
@@ -41,7 +64,28 @@ pub struct LoopCommands(pub Arc<tokio::sync::Mutex<Option<mpsc::Receiver<AgentCo
 pub struct LoopStart(pub Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>);
 
 /// The loop's view-event bus, for frontends to subscribe to.
+#[derive(Clone)]
 pub struct ViewEvents(pub Arc<EventBus<AgentViewEvent>>);
+
+impl ViewEvents {
+    pub fn new() -> Self {
+        Self(Arc::new(EventBus::new()))
+    }
+
+    pub fn broadcast(&self, event: AgentViewEvent) {
+        self.0.broadcast(event);
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<AgentViewEvent> {
+        self.0.subscribe()
+    }
+}
+
+impl Default for ViewEvents {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// What the session is called, what prompts it remembers, and how large its
 /// context window is — what a frontend needs to render the session.

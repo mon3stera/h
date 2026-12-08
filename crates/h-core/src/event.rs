@@ -10,12 +10,38 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentCommand {
     Prompt(UserInput),
+    /// Background plugin notification (e.g. subagent completion or failure)
+    /// that wakes an idle agent without echoing a user prompt in the UI.
+    SystemWakeup(String),
     Run(Command),
     Cancel,
     /// Replays the whole conversation onto the view bus, so a frontend that
     /// missed part of the stream (a reconnected IDE webview) can rebuild its
     /// transcript without restarting the session.
     Rebroadcast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentRunState {
+    Running,
+    Idle,
+    Completed,
+    Error,
+    Cancelled,
+}
+
+/// Snapshot of one active or recently settled subagent for UI status bars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubagentView {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<String>,
+    pub state: SubagentRunState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,8 +88,13 @@ pub enum AgentViewEvent {
     /// A slash command finished, whether successfully or with an error already
     /// reported through [`Self::Err`].
     CommandFinished(Command),
+    /// Full snapshot of currently tracked subagents for the UI footer.
+    Subagents(Vec<SubagentView>),
     /// Context compaction completed and replaced the previous context window.
     ContextCompacted,
+    /// Informational status notice rendered inline in the transcript (for
+    /// example background compartment lifecycle updates).
+    Notice(String),
     /// `completed` is true when the turn ended because the model finished
     /// speaking, rather than because it failed part way through. `error`
     /// carries the terminal failure message when the turn ended with an error.

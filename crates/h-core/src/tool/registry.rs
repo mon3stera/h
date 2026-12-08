@@ -1,27 +1,207 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 use super::{
     DefaultPresenter, DynTool, Presentation, Presenter, Summary, ToolCall, ToolCallResult,
-    ToolDefinition,
+    ToolDefinition, ToolProgress, ToolProgressReporter,
 };
 
 struct RegisteredTool {
-    tool: Box<dyn DynTool>,
-    presenter: Box<dyn Presenter>,
+    tool: Arc<dyn DynTool>,
+    presenter: Arc<dyn Presenter>,
+    deferred: bool,
+}
+
+#[derive(Clone)]
+struct CatalogEntry {
+    tool: Arc<dyn DynTool>,
+    presenter: Arc<dyn Presenter>,
+    summary: String,
+}
+
+/// Shared read-only view of every tool contributed to a [`ToolSink`] (built-in,
+/// plugin, and MCP tools). Subagent runtimes use [`Self::subset`] to delegate
+/// an arbitrary allowlist of tools to a child agent without re-instantiating
+/// them.
+#[derive(Clone, Default)]
+pub struct ToolCatalog {
+    entries: Arc<Mutex<BTreeMap<String, CatalogEntry>>>,
+}
+
+impl ToolCatalog {
+    fn insert(&self, tool: Arc<dyn DynTool>, presenter: Arc<dyn Presenter>, summary: Option<&str>) {
+        let name = tool.name().to_owned();
+        let resolved_summary = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| first_sentence(tool.description()));
+        self.entries
+            .lock()
+            .expect("tool catalog lock poisoned")
+            .insert(
+                name,
+                CatalogEntry {
+                    tool,
+                    presenter,
+                    summary: resolved_summary,
+                },
+            );
+    }
+
+    /// Lists `(name, summary)` for every registered tool not matching
+    /// `denylist` (exact name or trailing `*` prefix pattern such as
+    /// `"subagent_*"`).
+    pub fn delegatable_catalog(&self, denylist: &[&str]) -> Vec<(String, String)> {
+        self.entries
+            .lock()
+            .expect("tool catalog lock poisoned")
+            .iter()
+            .filter(|(name, _)| !matches_denylist(name, denylist))
+            .map(|(name, entry)| (name.clone(), entry.summary.clone()))
+            .collect()
+    }
+
+    /// Builds a fresh [`ToolSink`] containing only the requested `names` as
+    /// immediately active (non-deferred) tools. Rejects denied or unknown tool
+    /// names with a descriptive error.
+    pub fn subset(&self, names: &[String], denylist: &[&str]) -> anyhow::Result<ToolSink> {
+        let guard = self.entries.lock().expect("tool catalog lock poisoned");
+        let sink = ToolSink::new();
+        let mut seen = HashSet::new();
+        let mut denied = Vec::new();
+        let mut unknown = Vec::new();
+
+        for raw in names {
+            let name = raw.trim();
+            if name.is_empty() || !seen.insert(name.to_owned()) {
+                continue;
+            }
+            if matches_denylist(name, denylist) {
+                denied.push(name.to_owned());
+                continue;
+            }
+            if let Some(entry) = guard.get(name) {
+                sink.push_shared_with_presenter(
+                    Arc::clone(&entry.tool),
+                    Arc::clone(&entry.presenter),
+                );
+            } else {
+                unknown.push(name.to_owned());
+            }
+        }
+
+        if !denied.is_empty() {
+            anyhow::bail!(
+                "tools cannot be delegated to subagents: {}",
+                denied.join(", ")
+            );
+        }
+        if !unknown.is_empty() {
+            let available: Vec<&str> = guard
+                .keys()
+                .map(String::as_str)
+                .filter(|n| !matches_denylist(n, denylist))
+                .collect();
+            anyhow::bail!(
+                "unknown tool(s): {}; available delegatable tools: {}",
+                unknown.join(", "),
+                available.join(", ")
+            );
+        }
+
+        Ok(sink)
+    }
+}
+
+fn matches_denylist(name: &str, denylist: &[&str]) -> bool {
+    denylist.iter().any(|pattern| {
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            name == *pattern
+        }
+    })
+}
+
+#[derive(Default)]
+struct ExpansionState {
+    /// Tools currently exposed to the model (all non-deferred tools + any
+    /// expanded deferred tools).
+    active: HashSet<String>,
+    /// All deferred tool names -> one-line summaries (sorted for stable prompts).
+    deferred_catalog: BTreeMap<String, String>,
+    /// Newly expanded deferred tool names waiting to be appended to the model
+    /// via `Model::define_tools` before the next request.
+    pending_model_sync: Vec<String>,
+}
+
+/// Result of attempting to expand one or more deferred tools.
+#[derive(Debug, Default)]
+pub(crate) struct ExpandOutcome {
+    pub expanded: Vec<String>,
+    pub already_active: Vec<String>,
+    pub unknown: Vec<String>,
+}
+
+/// Shared handle allowing [`super::ToolExpandTool`] to activate deferred tools
+/// stored in the owning [`ToolRegistry`].
+#[derive(Clone, Default)]
+pub(crate) struct ToolExpansionHandle {
+    state: Arc<Mutex<ExpansionState>>,
+}
+
+impl ToolExpansionHandle {
+    pub(crate) fn expand(&self, names: &[String]) -> ExpandOutcome {
+        let mut state = self.state.lock().expect("tool expansion lock poisoned");
+        let mut outcome = ExpandOutcome::default();
+        let mut seen = HashSet::new();
+
+        for raw in names {
+            let name = raw.trim();
+            if name.is_empty() || !seen.insert(name.to_owned()) {
+                continue;
+            }
+            if state.active.contains(name) {
+                outcome.already_active.push(name.to_owned());
+            } else if state.deferred_catalog.contains_key(name) {
+                state.active.insert(name.to_owned());
+                state.pending_model_sync.push(name.to_owned());
+                outcome.expanded.push(name.to_owned());
+            } else {
+                outcome.unknown.push(name.to_owned());
+            }
+        }
+
+        outcome
+    }
+
+    pub(crate) fn remaining_deferred(&self) -> Vec<String> {
+        let state = self.state.lock().expect("tool expansion lock poisoned");
+        state
+            .deferred_catalog
+            .keys()
+            .filter(|name| !state.active.contains(name.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 pub struct ToolRegistry {
     tools: HashMap<String, RegisteredTool>,
+    expansion: Arc<Mutex<ExpansionState>>,
 }
 
-/// One tool contributed to a [`ToolSink`]: the tool plus how its calls render.
+/// One tool contributed to a [`ToolSink`]: the tool, how its calls render, and
+/// whether its schema is deferred until `tool_expand` is invoked.
 pub struct ToolContribution {
-    pub tool: Box<dyn DynTool>,
-    pub presenter: Box<dyn Presenter>,
+    pub tool: Arc<dyn DynTool>,
+    pub presenter: Arc<dyn Presenter>,
+    pub deferred: bool,
+    pub summary: Option<String>,
 }
 
 /// A contribution-style tool collection: plugins push tools in, the host
@@ -30,11 +210,19 @@ pub struct ToolContribution {
 #[derive(Clone, Default)]
 pub struct ToolSink {
     tools: Arc<Mutex<Vec<ToolContribution>>>,
+    catalog: ToolCatalog,
 }
 
 impl ToolSink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a persistent shared catalog of every tool pushed into this sink
+    /// (retained even after [`Self::take`] drains contributions into the main
+    /// agent).
+    pub fn catalog(&self) -> ToolCatalog {
+        self.catalog.clone()
     }
 
     pub fn push_boxed(&self, tool: Box<dyn DynTool>) {
@@ -45,11 +233,26 @@ impl ToolSink {
         self.push_boxed(Box::new(tool));
     }
 
-    pub fn push_boxed_with_presenter(&self, tool: Box<dyn DynTool>, presenter: Box<dyn Presenter>) {
+    pub fn push_shared_with_presenter(
+        &self,
+        tool: Arc<dyn DynTool>,
+        presenter: Arc<dyn Presenter>,
+    ) {
+        self.catalog
+            .insert(Arc::clone(&tool), Arc::clone(&presenter), None);
         self.tools
             .lock()
             .expect("tool sink lock poisoned")
-            .push(ToolContribution { tool, presenter });
+            .push(ToolContribution {
+                tool,
+                presenter,
+                deferred: false,
+                summary: None,
+            });
+    }
+
+    pub fn push_boxed_with_presenter(&self, tool: Box<dyn DynTool>, presenter: Box<dyn Presenter>) {
+        self.push_shared_with_presenter(Arc::from(tool), Arc::from(presenter));
     }
 
     pub fn push_with_presenter(
@@ -244,5 +447,16 @@ impl ToolRegistry {
 impl Default for ToolRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn first_sentence(description: &str) -> String {
+    let trimmed = description.trim();
+    if let Some(idx) = trimmed.find(". ") {
+        format!("{}.", &trimmed[..idx])
+    } else if let Some(first_line) = trimmed.lines().next() {
+        first_line.trim().to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
