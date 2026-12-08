@@ -355,10 +355,26 @@ fn collapsible_group_kind(presentation: &Presentation) -> Option<ToolGroupKind> 
     }
 }
 
+/// Images a folded run carried. Collapsing a group must not silently drop the
+/// one block whose whole point is that it cannot be summarized.
+fn folded_images(run: &[&Presentation]) -> Vec<DisplayBlock> {
+    run.iter()
+        .flat_map(|presentation| {
+            presentation
+                .blocks
+                .iter()
+                .chain(presentation.detail_blocks.iter())
+        })
+        .filter(|block| matches!(block, DisplayBlock::Image { .. }))
+        .cloned()
+        .collect()
+}
+
 /// Folds a run of exploratory presentations into one synthetic presentation, so
 /// the ordinary tool rendering draws it — title, glyphs and all.
 pub fn explore_presentation(run: &[&Presentation]) -> Presentation {
-    let blocks = summarize_tool_targets(run);
+    let mut blocks = summarize_tool_targets(run);
+    blocks.extend(folded_images(run));
 
     Presentation {
         call_id: run
@@ -401,6 +417,8 @@ pub fn edit_presentation(run: &[&Presentation]) -> Presentation {
         )));
     }
 
+    blocks.extend(folded_images(run));
+
     Presentation {
         call_id: run
             .first()
@@ -433,6 +451,8 @@ pub fn bash_presentation(run: &[&Presentation]) -> Presentation {
         let remaining = run.len() - NAMED_TARGET_LIMIT;
         blocks.push(DisplayBlock::Summary(format!("... +{remaining} more")));
     }
+
+    blocks.extend(folded_images(run));
 
     Presentation {
         call_id: run
@@ -1317,5 +1337,51 @@ mod view_event_tests {
             groups[2],
             RenderGroup::Unit(RenderUnit::Tool(p)) if matches!(p.status, ToolCallStatus::Failed { .. })
         ));
+    }
+
+    /// Folding a run rewrites its blocks from scratch, which must not throw away
+    /// the images read tools put there — a screenshot the agent asked to see
+    /// cannot be recovered by a summary line.
+    #[test]
+    fn folding_a_run_keeps_the_images_it_carried() {
+        let read_with_image = |path: &str| {
+            RenderUnit::Tool(Presentation {
+                call_id: ToolCallId(format!("call-{path}")),
+                name: "ReadFile".to_owned(),
+                label: "built-in".to_owned(),
+                target: Some(path.to_owned()),
+                status: ToolCallStatus::Succeeded,
+                blocks: vec![
+                    DisplayBlock::Image {
+                        path: path.to_owned(),
+                        caption: None,
+                        width: 4,
+                        height: 4,
+                        max_rows: 2,
+                    },
+                    DisplayBlock::Summary("4x4".to_owned()),
+                ],
+                detail_blocks: Vec::new(),
+            })
+        };
+
+        let units = [read_with_image("a.png"), read_with_image("b.png")];
+
+        let groups = group_units(&units);
+        let [RenderGroup::Explore(run)] = groups.as_slice() else {
+            panic!("expected one Explore group, got {} groups", groups.len());
+        };
+
+        let folded = explore_presentation(run);
+        let images: Vec<&str> = folded
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                DisplayBlock::Image { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(images, ["a.png", "b.png"]);
     }
 }
