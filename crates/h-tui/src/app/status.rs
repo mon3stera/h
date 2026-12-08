@@ -3,12 +3,18 @@
 use std::time::Duration;
 
 use ratatui::{
-    layout::Alignment,
-    style::{Color, Style},
+    Frame,
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
+    widgets::Paragraph,
 };
+use unicode_width::UnicodeWidthStr;
 
-use h_core::command::Command;
+use h_core::{
+    command::Command,
+    event::{SubagentRunState, SubagentView},
+};
 
 use crate::{format_tokens, rainbow_spans};
 
@@ -26,6 +32,9 @@ pub(super) const SPINNER_WORD: &str = "h-ing...";
 /// equals character count), plus a rest frame where the whole word is back in
 /// the default color before the gray wave restarts.
 const SPINNER_CHASE_PERIOD: usize = SPINNER_WORD.len() + 1;
+
+/// Maximum rows reserved at the very bottom for subagent status entries.
+const MAX_SUBAGENT_ROWS: usize = 5;
 
 impl App {
     pub(super) fn advance_spinner(&mut self) {
@@ -103,6 +112,7 @@ impl App {
                 Command::Clear => "starting session...",
                 Command::Compact => "compacting...",
                 Command::Dream => "dreaming...",
+                Command::Effort(_) => "updating thinking effort...",
             },
         );
 
@@ -124,6 +134,13 @@ impl App {
             if let Some(effort) = &startup.thinking_effort {
                 spans.push(Span::styled(format!(" · {effort}"), muted));
             }
+        }
+
+        if self.state.verbose {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", muted));
+            }
+            spans.push(Span::styled("verbose", Style::default().fg(Color::Cyan)));
         }
 
         Line::from(spans)
@@ -218,6 +235,125 @@ impl App {
     pub(super) fn context_line(&self) -> Line<'static> {
         Line::from(self.context_spans()).alignment(Alignment::Right)
     }
+
+    pub(super) fn subagents_height(&self) -> u16 {
+        self.state.subagents.len().min(MAX_SUBAGENT_ROWS) as u16
+    }
+
+    pub(super) fn render_subagents(&self, frame: &mut Frame, area: Rect) {
+        let total = self.state.subagents.len();
+        if total == 0 || area.height == 0 {
+            return;
+        }
+
+        let visible_rows = (area.height as usize).min(MAX_SUBAGENT_ROWS);
+        let overflow = total > visible_rows;
+        let shown_count = if overflow {
+            visible_rows.saturating_sub(1)
+        } else {
+            total.min(visible_rows)
+        };
+
+        // Settled subagents stay listed so they can be resumed, but they must
+        // never crowd a running one out of the capped rows. The sort is stable,
+        // so creation order still holds inside each group.
+        let mut ordered: Vec<&SubagentView> = self.state.subagents.iter().collect();
+        ordered.sort_by_key(|subagent| subagent.state != SubagentRunState::Running);
+
+        for (idx, subagent) in ordered.into_iter().take(shown_count).enumerate() {
+            let row = Rect {
+                x: area.x,
+                y: area.y + idx as u16,
+                width: area.width,
+                height: 1,
+            };
+            self.render_subagent_row(frame, row, subagent);
+        }
+
+        if overflow {
+            let hidden = total - shown_count;
+            let row = Rect {
+                x: area.x,
+                y: area.y + shown_count as u16,
+                width: area.width,
+                height: 1,
+            };
+            let label = if hidden == 1 {
+                "  … +1 more subagent".to_owned()
+            } else {
+                format!("  … +{hidden} more subagents")
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                row,
+            );
+        }
+    }
+
+    fn render_subagent_row(&self, frame: &mut Frame, area: Rect, subagent: &SubagentView) {
+        let status_span = self.subagent_status_span(subagent.state);
+        let status_width = status_span.content.width() as u16;
+        let [left, right] = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Max(status_width.saturating_add(1)),
+        ])
+        .areas(area);
+
+        let left_line = subagent_label_line(subagent);
+        let right_line = Line::from(vec![status_span]).alignment(Alignment::Right);
+
+        frame.render_widget(Paragraph::new(left_line), left);
+        frame.render_widget(Paragraph::new(right_line), right);
+    }
+
+    /// `Completed` and `Cancelled` are reserved: the manager reports settled
+    /// work as `Idle` today, but both states are part of the wire protocol and
+    /// already have a row style so a future producer needs no UI change.
+    fn subagent_status_span(&self, state: SubagentRunState) -> Span<'static> {
+        match state {
+            SubagentRunState::Running => Span::styled(
+                format!("{} running...", SPINNER[self.spinner]),
+                Style::default().fg(Color::Cyan),
+            ),
+            SubagentRunState::Idle => Span::styled("idle", Style::default().fg(Color::Green)),
+            SubagentRunState::Completed => Span::styled("done", Style::default().fg(Color::Green)),
+            SubagentRunState::Error => Span::styled(
+                "error",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            SubagentRunState::Cancelled => {
+                Span::styled("cancelled", Style::default().fg(Color::DarkGray))
+            }
+        }
+    }
+}
+
+fn subagent_label_line(subagent: &SubagentView) -> Line<'static> {
+    let muted = Style::default().fg(Color::DarkGray);
+    let mut spans = vec![
+        Span::styled("- ", muted),
+        Span::raw(subagent.name.clone()),
+    ];
+
+    if !subagent.model.is_empty() {
+        let model_tag = match &subagent.thinking_effort {
+            Some(effort) if !effort.is_empty() => format!(" ({} · {effort})", subagent.model),
+            _ => format!(" ({})", subagent.model),
+        };
+        spans.push(Span::styled(model_tag, muted));
+    }
+
+    if let Some(detail) = &subagent.detail {
+        let trimmed = detail.trim();
+        if !trimmed.is_empty() {
+            spans.push(Span::styled(format!(" · {trimmed}"), muted));
+        }
+    }
+
+    Line::from(spans)
 }
 
 /// The remaining-context bar: ten cells, the filled share as solid blocks and

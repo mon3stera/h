@@ -38,6 +38,13 @@ impl App {
             return Flow::Quit;
         }
 
+        // Ctrl+O toggles compact/verbose tool presentations anywhere in the session.
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.state.toggle_verbose();
+
+            return Flow::Continue;
+        }
+
         if self.asking.is_some() && key.code == KeyCode::Esc {
             // Keep an outstanding ask alive until TurnFinished so cancellation
             // wins over its reply channel closing; the agent can then record
@@ -78,14 +85,14 @@ impl App {
         match self.command_menu.handle_key(key) {
             CommandEvent::Ignored => {}
             CommandEvent::Consumed => return Flow::Continue,
-            CommandEvent::Complete(command) => {
-                self.input.replace(command.label());
-                self.command_menu.update(command.label());
+            CommandEvent::Complete(text) => {
+                self.input.replace(text);
+                self.command_menu.update(text);
 
                 return Flow::Continue;
             }
-            CommandEvent::Submit(command) => {
-                self.input.replace(command.label());
+            CommandEvent::Submit(text) => {
+                self.input.replace(text);
 
                 if let Some(input) = self.input.take() {
                     self.command_menu.reset();
@@ -110,9 +117,20 @@ impl App {
 
         let page = self.viewport as isize;
 
+        let turn_jump = key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::ALT | KeyModifiers::CONTROL);
+
         match key.code {
             KeyCode::PageUp => self.transcript.scroll(-page, self.viewport as usize),
             KeyCode::PageDown => self.transcript.scroll(page, self.viewport as usize),
+            // Cmd/Alt/Ctrl + Up/Down jump directly between turn final outputs.
+            KeyCode::Up if turn_jump => {
+                self.transcript.jump_prev_turn(self.viewport as usize);
+            }
+            KeyCode::Down if turn_jump => {
+                self.transcript.jump_next_turn(self.viewport as usize);
+            }
             // Plain Up and Down belong to the prompt box; scrolling takes Shift.
             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.transcript.scroll(-PAGE, self.viewport as usize);
@@ -156,6 +174,14 @@ impl App {
                 }
             }
 
+            return;
+        }
+
+        if !input.has_images()
+            && let Some(hint) = Command::usage_hint(&text)
+        {
+            self.state.push_unit(RenderUnit::Err(hint.to_owned()));
+            self.transcript.pin();
             return;
         }
 

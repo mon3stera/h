@@ -375,3 +375,136 @@ fn the_spinner_word_stays_whole_as_the_glyphs_rotate() {
 
     assert!(rows.iter().any(|row| row.contains("h-ing...")), "{rows:?}");
 }
+
+#[test]
+fn subagents_render_below_the_main_model_status_line() {
+    use h_core::event::{SubagentRunState, SubagentView};
+
+    let (mut app, mut terminal) = app_with_size(90, 12);
+
+    app.handle_agent_event(AgentViewEvent::Startup {
+        model: "gbu-gemini-4-neon".to_owned(),
+        thinking_effort: Some("medium".to_owned()),
+    });
+    app.handle_agent_event(AgentViewEvent::Subagents(vec![
+        SubagentView {
+            id: "sub_1".to_owned(),
+            name: "Reviewer".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            thinking_effort: Some("low".to_owned()),
+            state: SubagentRunState::Running,
+            detail: None,
+        },
+        SubagentView {
+            id: "sub_2".to_owned(),
+            name: "Explorer".to_owned(),
+            model: "gbu-gemini-4-neon".to_owned(),
+            thinking_effort: Some("medium".to_owned()),
+            state: SubagentRunState::Error,
+            detail: None,
+        },
+    ]));
+
+    let rows = drawn(&mut app, &mut terminal);
+    let len = rows.len();
+
+    assert!(
+        rows[len - 3].starts_with("gbu-gemini-4-neon · medium"),
+        "main status line stays directly above subagents: {rows:?}"
+    );
+    assert!(
+        rows[len - 2].starts_with("- Reviewer (deepseek-flash · low)")
+            && rows[len - 2].ends_with("running..."),
+        "first subagent row should render below main status line: {rows:?}"
+    );
+    assert!(
+        rows[len - 1].starts_with("- Explorer (gbu-gemini-4-neon · medium)")
+            && rows[len - 1].ends_with("error"),
+        "second subagent row should render at the very bottom: {rows:?}"
+    );
+
+    // Starting a fresh session clears the subagent rows back to zero height.
+    app.handle_agent_event(AgentViewEvent::SessionStarted);
+    let rows = drawn(&mut app, &mut terminal);
+    assert!(
+        rows.last()
+            .is_some_and(|row| row.starts_with("gbu-gemini-4-neon · medium")),
+        "clearing session restores main status line to the bottom row: {rows:?}"
+    );
+}
+
+#[test]
+fn subagents_bar_caps_at_five_rows_with_overflow_summary() {
+    use h_core::event::{SubagentRunState, SubagentView};
+
+    let (mut app, mut terminal) = app_with_size(80, 14);
+    let list = (1..=7)
+        .map(|i| SubagentView {
+            id: format!("sub_{i}"),
+            name: format!("Worker{i}"),
+            model: "deepseek-flash".to_owned(),
+            thinking_effort: None,
+            state: SubagentRunState::Idle,
+            detail: None,
+        })
+        .collect();
+
+    app.handle_agent_event(AgentViewEvent::Subagents(list));
+    assert_eq!(app.subagents_height(), 5);
+
+    let rows = drawn(&mut app, &mut terminal);
+    let len = rows.len();
+    assert!(
+        rows[len - 5].starts_with("- Worker1 (deepseek-flash)") && rows[len - 5].ends_with("idle"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[len - 2].starts_with("- Worker4 (deepseek-flash)") && rows[len - 2].ends_with("idle"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[len - 1].contains("+3 more subagents"),
+        "fifth row should summarize remaining subagents: {rows:?}"
+    );
+}
+
+#[test]
+fn a_running_subagent_keeps_a_row_when_settled_ones_overflow() {
+    use h_core::event::{SubagentRunState, SubagentView};
+
+    let (mut app, mut terminal) = app_with_size(80, 14);
+    let idle = (1..=5).map(|i| SubagentView {
+        id: format!("sub_{i}"),
+        name: format!("Worker{i}"),
+        model: "deepseek-flash".to_owned(),
+        thinking_effort: None,
+        state: SubagentRunState::Idle,
+        detail: None,
+    });
+    let running = SubagentView {
+        id: "sub_6".to_owned(),
+        name: "LateWorker".to_owned(),
+        model: "deepseek-flash".to_owned(),
+        thinking_effort: None,
+        state: SubagentRunState::Running,
+        detail: Some("running...".to_owned()),
+    };
+    app.handle_agent_event(AgentViewEvent::Subagents(
+        idle.chain(std::iter::once(running)).collect(),
+    ));
+
+    let rows = drawn(&mut app, &mut terminal);
+
+    assert!(
+        rows.iter().any(|row| row.contains("LateWorker")),
+        "the running subagent must not be hidden behind the overflow row: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("+2 more subagents")),
+        "the two eldest settled subagents should overflow: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Worker4")),
+        "settled subagents must yield their rows to the running one: {rows:?}"
+    );
+}

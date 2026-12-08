@@ -70,6 +70,7 @@ async fn drive(
 ) -> anyhow::Result<()> {
     let mut app = App {
         context_window,
+        transcript: Transcript::new(picker.clone()),
         input: Input::new(picker),
         ..App::default()
     };

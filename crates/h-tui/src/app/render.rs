@@ -35,10 +35,12 @@ impl App {
         }
 
         let (composer_height, command_height) = self.composer_heights(frame.area().width);
-        let [composer, command_menu, status] = Layout::vertical([
+        let subagents_height = self.subagents_height();
+        let [composer, command_menu, status, subagents] = Layout::vertical([
             Constraint::Length(composer_height),
             Constraint::Length(command_height),
             Constraint::Length(STATUS_HEIGHT),
+            Constraint::Length(subagents_height),
         ])
         .areas(bottom);
 
@@ -63,6 +65,10 @@ impl App {
 
         frame.render_widget(Paragraph::new(self.model_line()), left);
         frame.render_widget(Paragraph::new(self.context_line()), right);
+
+        if subagents_height > 0 {
+            self.render_subagents(frame, subagents);
+        }
     }
 
     fn bottom_height(&self, width: u16) -> u16 {
@@ -71,6 +77,7 @@ impl App {
         composer
             .saturating_add(commands)
             .saturating_add(STATUS_HEIGHT)
+            .saturating_add(self.subagents_height())
     }
 
     fn composer_heights(&self, width: u16) -> (u16, u16) {
@@ -95,5 +102,6 @@ impl App {
         let rows = self.transcript.visible(area.height as usize);
 
         frame.render_widget(Paragraph::new(rows.to_vec()), area);
+        self.transcript.render_images(frame, area);
     }
 }

@@ -259,6 +259,59 @@ async fn escape_dismisses_the_command_menu_before_cancelling() {
 }
 
 #[tokio::test]
+async fn effort_command_guides_selection_and_submits_chosen_level() {
+    use h_core::config::ReasoningEffort;
+
+    let (mut app, _) = app_with_size(48, 12);
+    let (committer, mut received) = mpsc::channel(1);
+
+    for character in "/ef".chars() {
+        app.handle_key(
+            press(KeyCode::Char(character), KeyModifiers::NONE),
+            &committer,
+        )
+        .await;
+    }
+    // Pressing Enter on `/effort` completes to `/effort ` so the user can choose a level.
+    app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &committer)
+        .await;
+    assert_eq!(app.input.text(), "/effort ");
+    assert!(received.try_recv().is_err());
+
+    app.handle_key(press(KeyCode::Char('h'), KeyModifiers::NONE), &committer)
+        .await;
+    app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &committer)
+        .await;
+
+    assert_eq!(
+        received.recv().await,
+        Some(AgentCommand::Run(Command::Effort(ReasoningEffort::High)))
+    );
+}
+
+#[tokio::test]
+async fn invalid_effort_argument_shows_usage_instead_of_sending_prompt() {
+    let (mut app, _) = app_with_size(48, 10);
+    let (committer, mut received) = mpsc::channel(1);
+
+    for character in "/effort bogus".chars() {
+        app.handle_key(
+            press(KeyCode::Char(character), KeyModifiers::NONE),
+            &committer,
+        )
+        .await;
+    }
+    app.handle_key(press(KeyCode::Enter, KeyModifiers::ALT), &committer)
+        .await;
+
+    assert!(received.try_recv().is_err());
+    assert!(app.state.units.iter().any(|unit| matches!(
+        unit,
+        RenderUnit::Err(message) if message.contains("Usage: /effort")
+    )));
+}
+
+#[tokio::test]
 async fn typing_does_not_scroll_the_transcript() {
     let (mut app, _) = app_with_size(40, 10);
     let (committer, _rx) = mpsc::channel(1);
@@ -369,4 +422,104 @@ fn other_mouse_events_are_ignored() {
         app.transcript.is_pinned(),
         "only the wheel scrolls; a move must not"
     );
+}
+
+#[tokio::test]
+async fn ctrl_o_toggles_verbose_mode_and_updates_transcript_and_status_line() {
+    use crate::ui::StartupInfo;
+    use h_core::tool::{
+        DiffLine, DiffLineKind, DisplayBlock, Presentation, ToolCallId, ToolCallStatus,
+    };
+
+    let (mut app, mut terminal) = app_with_size(80, 20);
+    let (committer, _rx) = mpsc::channel(1);
+    app.state.startup = Some(StartupInfo {
+        model: "gpt-5.4".to_owned(),
+        thinking_effort: Some("high".to_owned()),
+    });
+    app.state.push_unit(RenderUnit::Tool(Presentation {
+        call_id: ToolCallId("call-1".to_owned()),
+        name: "Edit".to_owned(),
+        label: "built-in".to_owned(),
+        target: Some("src/main.rs".to_owned()),
+        status: ToolCallStatus::Succeeded,
+        blocks: vec![DisplayBlock::Summary("-1 +1 lines".to_owned())],
+        detail_blocks: vec![DisplayBlock::Diff {
+            lines: vec![
+                DiffLine {
+                    number: 10,
+                    kind: DiffLineKind::Removed,
+                    text: "old_value".to_owned(),
+                },
+                DiffLine {
+                    number: 10,
+                    kind: DiffLineKind::Added,
+                    text: "new_value".to_owned(),
+                },
+            ],
+        }],
+    }));
+
+    assert!(!app.state.verbose);
+    let compact_screen = drawn(&mut app, &mut terminal).join("\n");
+    assert!(compact_screen.contains("-1 +1 lines"));
+    assert!(!compact_screen.contains("old_value"));
+    assert!(!compact_screen.contains("verbose"));
+
+    app.handle_key(press(KeyCode::Char('o'), KeyModifiers::CONTROL), &committer)
+        .await;
+    assert!(app.state.verbose);
+    let verbose_screen = drawn(&mut app, &mut terminal).join("\n");
+    assert!(verbose_screen.contains("old_value"));
+    assert!(verbose_screen.contains("new_value"));
+    assert!(verbose_screen.contains("verbose"));
+
+    app.handle_key(press(KeyCode::Char('o'), KeyModifiers::CONTROL), &committer)
+        .await;
+    assert!(!app.state.verbose);
+    let back_to_compact = drawn(&mut app, &mut terminal).join("\n");
+    assert!(!back_to_compact.contains("old_value"));
+    assert!(!back_to_compact.contains("verbose"));
+}
+
+#[tokio::test]
+async fn super_alt_and_ctrl_arrows_jump_between_turn_boundaries() {
+    let (mut app, mut terminal) = app_with_size(60, 12);
+    let (committer, _) = mpsc::channel(4);
+
+    let filler = (0..10)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for turn in 1..=3 {
+        app.state
+            .units
+            .push(RenderUnit::Prompt(format!("prompt {turn}")));
+        app.state
+            .units
+            .push(RenderUnit::Text(format!("turn {turn} final\n{filler}")));
+        app.state
+            .units
+            .push(RenderUnit::Done(std::time::Duration::from_secs(1), None));
+    }
+    app.state.revision += 1;
+    drawn(&mut app, &mut terminal);
+    assert!(app.transcript.is_pinned());
+
+    for modifier in [KeyModifiers::SUPER, KeyModifiers::ALT, KeyModifiers::CONTROL] {
+        app.transcript.pin();
+        app.handle_key(press(KeyCode::Up, modifier), &committer)
+            .await;
+        assert!(
+            !app.transcript.is_pinned(),
+            "{modifier:?}+Up should jump to previous turn anchor"
+        );
+        app.handle_key(press(KeyCode::Down, modifier), &committer)
+            .await;
+        assert!(
+            app.transcript.is_pinned(),
+            "{modifier:?}+Down from the last anchor should re-pin to newest output"
+        );
+    }
 }
