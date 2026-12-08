@@ -771,3 +771,143 @@ async fn killing_a_subagent_during_a_wait_returns_removed_instead_of_timing_out(
     manager.clear_all();
     kernel.dispose().await;
 }
+
+/// A budget cut is not a finished turn just because the model managed to say
+/// something first: the preamble must not be reported as the answer.
+#[tokio::test]
+async fn an_exhausted_request_budget_is_reported_even_after_partial_text() {
+    let kernel = Kernel::new();
+    let root = kernel.root_ctx();
+    let sink = ToolSink::new();
+    sink.push(DummyReadTool);
+
+    let llm = LlmService(Arc::new(FakeLlm::new(vec![(
+        "capped-model",
+        vec![Ok(vec![
+            ModelSignal::TextDelta("Working on it, let me read the file…".to_owned()),
+            ModelSignal::ToolCallStarted(ToolCall::new(
+                "c1",
+                "read_file",
+                json!({"value": "lib.rs"}),
+            )),
+            ModelSignal::Completed {
+                reason: CompletedReason::NeedCall,
+                usage: None,
+            },
+        ])],
+        Duration::ZERO,
+    )])));
+
+    let manager = SubagentManager::new(sink.catalog(), llm, root.clone());
+    manager.set_main_turn_active(true);
+
+    let spawned = manager
+        .spawn(SpawnSpec {
+            name: "Capped".to_owned(),
+            prompt: "read two files".to_owned(),
+            tools: Some(vec!["read_file".to_owned()]),
+            model: None,
+            reasoning_effort: None,
+            max_requests: Some(1),
+        })
+        .unwrap();
+
+    let outcome = manager
+        .wait(Some(vec![spawned.id.clone()]), WaitMode::All, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert!(outcome.has_error);
+    let snapshot = outcome.agents.into_iter().next().unwrap();
+    assert_eq!(snapshot.state, SubagentRunState::Error);
+    assert_eq!(snapshot.completion_reason, Some("max_requests"));
+    assert!(
+        snapshot
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("max_requests=1"))
+    );
+    assert_eq!(
+        snapshot.last_output.as_deref(),
+        Some("Working on it, let me read the file…"),
+        "partial text must survive the failure so the main agent can resume"
+    );
+
+    manager.clear_all();
+    kernel.dispose().await;
+}
+
+/// Every tool call is announced twice (running, then finished); the activity
+/// log must read as a list of calls, not of announcements.
+#[tokio::test]
+async fn tool_progress_is_recorded_once_per_call() {
+    let kernel = Kernel::new();
+    let root = kernel.root_ctx();
+    let sink = ToolSink::new();
+    sink.push(DummyReadTool);
+
+    let llm = LlmService(Arc::new(FakeLlm::new(vec![(
+        "once-model",
+        vec![
+            // A batch of two parallel calls: the agent announces both as
+            // running, then reports both as finished.
+            Ok(vec![
+                ModelSignal::ToolCallStarted(ToolCall::new(
+                    "c1",
+                    "read_file",
+                    json!({"value": "lib.rs"}),
+                )),
+                ModelSignal::ToolCallStarted(ToolCall::new(
+                    "c2",
+                    "read_file",
+                    json!({"value": "manager.rs"}),
+                )),
+                ModelSignal::Completed {
+                    reason: CompletedReason::NeedCall,
+                    usage: None,
+                },
+            ]),
+            Ok(vec![
+                ModelSignal::TextDelta("done".to_owned()),
+                ModelSignal::Completed {
+                    reason: CompletedReason::Final,
+                    usage: None,
+                },
+            ]),
+        ],
+        Duration::ZERO,
+    )])));
+
+    let manager = SubagentManager::new(sink.catalog(), llm, root.clone());
+    manager.set_main_turn_active(true);
+
+    let spawned = manager
+        .spawn(SpawnSpec {
+            name: "Once".to_owned(),
+            prompt: "read it".to_owned(),
+            tools: Some(vec!["read_file".to_owned()]),
+            model: None,
+            reasoning_effort: None,
+            max_requests: None,
+        })
+        .unwrap();
+
+    let outcome = manager
+        .wait(Some(vec![spawned.id.clone()]), WaitMode::All, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let snapshot = outcome.agents.into_iter().next().unwrap();
+    assert_eq!(snapshot.state, SubagentRunState::Idle);
+    assert_eq!(snapshot.completion_reason, Some("completed"));
+    assert_eq!(
+        snapshot.recent_activity.len(),
+        2,
+        "one call must produce one activity line, got {:?}",
+        snapshot.recent_activity
+    );
+    assert_eq!(snapshot.steps, 2);
+
+    manager.clear_all();
+    kernel.dispose().await;
+}

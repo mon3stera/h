@@ -112,6 +112,11 @@ struct SubagentEntry {
     accumulated_tokens: usize,
     current_turn_tokens: usize,
     recent_activity: VecDeque<String>,
+    /// Call ids already written into `recent_activity`. The agent announces
+    /// every call twice — running, then finished — and a batch of parallel
+    /// calls restarts the whole run per round, so the label alone cannot tell
+    /// a repeat from a second call.
+    recorded_calls: HashSet<String>,
     last_output: Option<String>,
     last_error: Option<String>,
     completion_reason: Option<&'static str>,
@@ -293,6 +298,7 @@ impl SubagentManager {
                 accumulated_tokens: 0,
                 current_turn_tokens: 0,
                 recent_activity: VecDeque::new(),
+                recorded_calls: HashSet::new(),
                 last_output: None,
                 last_error: None,
                 completion_reason: None,
@@ -647,15 +653,17 @@ impl SubagentManager {
         }
     }
 
-    fn record_tool_progress(&self, id: &str, detail: String, increment_step: bool) {
+    fn record_tool_progress(&self, id: &str, call_id: &str, detail: String, started: bool) {
         {
             let mut guard = self.state.lock();
             if let Some(entry) = guard.agents.get_mut(id) {
-                if increment_step {
+                if started {
                     entry.steps += 1;
                 }
                 entry.detail = Some(truncate_chars(&detail, MAX_DETAIL_CHARS));
-                entry.push_activity(detail);
+                if entry.recorded_calls.insert(call_id.to_owned()) {
+                    entry.push_activity(detail);
+                }
             }
         }
         self.notify_change();
@@ -705,6 +713,13 @@ impl SubagentManager {
             match state {
                 SubagentRunState::Error => {
                     let msg = error.unwrap_or_else(|| "subagent failed".to_owned());
+                    // A turn can fail *after* producing text (a budget cut, a
+                    // panic mid-answer). The text is still real context the
+                    // main agent may want to resume from, so keep it alongside
+                    // the error instead of throwing it away.
+                    if let Some(text) = output.filter(|text| !text.trim().is_empty()) {
+                        entry.last_output = Some(truncate_chars(&text, MAX_OUTPUT_SNIPPET_CHARS));
+                    }
                     entry.detail = Some(truncate_chars(&msg, MAX_DETAIL_CHARS));
                     entry.last_error = Some(msg.clone());
                     entry.push_activity(format!("ERROR: {}", truncate_chars(&msg, 120)));
@@ -890,7 +905,12 @@ async fn run_actor(
                         };
                         let is_running =
                             matches!(pres.status, h_core::tool::ToolCallStatus::Running);
-                        collector_mgr.record_tool_progress(&collector_id, detail, is_running);
+                        collector_mgr.record_tool_progress(
+                            &collector_id,
+                            pres.call_id.as_str(),
+                            detail,
+                            is_running,
+                        );
                     }
                     AgentViewEvent::TokenUsage {
                         turn: Some(tokens), ..
@@ -930,7 +950,12 @@ async fn run_actor(
                 let (final_text, completed_ok, turn_error) = collected;
                 if let Some(err) = turn_error {
                     manager.finish_turn(&id, SubagentRunState::Error, None, Some(err));
-                } else if !completed_ok && final_text.trim().is_empty() {
+                } else if !completed_ok {
+                    // `completed` means the model reached a final answer, not
+                    // that it emitted some text: a turn cut off after one
+                    // request still has a preamble sitting in `final_text`, and
+                    // reporting that as a finished turn would let a truncated
+                    // subagent look successful.
                     let (msg, reason) = match max_requests {
                         Some(limit) => (
                             format!(
@@ -943,10 +968,11 @@ async fn run_actor(
                             Some("no_final_answer"),
                         ),
                     };
+                    let partial = Some(final_text).filter(|text| !text.trim().is_empty());
                     manager.finish_turn_with_reason(
                         &id,
                         SubagentRunState::Error,
-                        None,
+                        partial,
                         Some(msg),
                         reason,
                     );
