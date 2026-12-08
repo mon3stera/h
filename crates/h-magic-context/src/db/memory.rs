@@ -186,6 +186,41 @@ impl Db {
         Ok(rows)
     }
 
+    /// Lists both active and archived memories belonging to `scope_path` plus
+    /// global `PREFERENCES` memories, optionally filtered by `category`.
+    pub fn list_for_scope(
+        &self,
+        scope_path: &str,
+        category: Option<MemoryCategory>,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        let conn = self.lock();
+        let rows = if let Some(cat) = category {
+            let mut stmt = conn.prepare(
+                "SELECT id, category, scope_path, summary, content, importance, hit_count,
+                        last_hit_at, archived, created_at, updated_at
+                 FROM memories
+                 WHERE category = ?1
+                   AND ((category = 'PREFERENCES' AND scope_path IS NULL)
+                        OR (category != 'PREFERENCES' AND scope_path = ?2))
+                 ORDER BY id ASC",
+            )?;
+            stmt.query_map(params![cat.as_str(), scope_path], row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, category, scope_path, summary, content, importance, hit_count,
+                        last_hit_at, archived, created_at, updated_at
+                 FROM memories
+                 WHERE (category = 'PREFERENCES' AND scope_path IS NULL)
+                    OR (category != 'PREFERENCES' AND scope_path = ?1)
+                 ORDER BY id ASC",
+            )?;
+            stmt.query_map([scope_path], row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
     /// Marks the specified memories archived (`archived = 1`).
     pub fn archive_memories(&self, ids: &[i64]) -> anyhow::Result<usize> {
         if ids.is_empty() {

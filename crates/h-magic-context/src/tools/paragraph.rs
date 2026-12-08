@@ -126,7 +126,7 @@ impl CtxReduceTool {
 
 #[derive(Clone, Deserialize, JsonSchema)]
 pub struct CtxReduceArgs {
-    /// Paragraph numbers or ranges to fold out of active context (e.g. `"1, 2, 4-10"` or `[1, 2, "4-10"]`). Reduced paragraphs are also excluded when the organizer builds a Compartment.
+    /// Paragraph numbers or ranges to omit from future Organizer compaction input (e.g. `"1, 2, 4-10"` or `[1, 2, "4-10"]`). Does not mutate the current active conversation context.
     pub paragraphs: ParagraphSpec,
 }
 
@@ -152,7 +152,7 @@ impl TypedTool for CtxReduceTool {
     }
 
     fn description(&self) -> &'static str {
-        "Fold specified paragraph numbers or ranges (`§N§`, e.g. `\"1, 2, 4-10\"`) out of the active context window. Reduced paragraphs are replaced with a compact placeholder and excluded from future Compartment summaries; original text stays stored in SQLite and can be restored anytime via `ctx_expand`."
+        "Mark specified paragraph numbers or ranges (`§N§`, e.g. `\"1, 2, 4-10\"`) as reduced so they are replaced with a compact tombstone in the Organizer's input during future Compartment compaction. Does not alter the live active context (preserving prompt cache); original text stays stored in SQLite and can be restored anytime via `ctx_expand`."
     }
 
     async fn call(&self, args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {

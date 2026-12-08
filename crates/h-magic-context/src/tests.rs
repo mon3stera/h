@@ -595,7 +595,9 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
         Message::ToolCallResult { output, .. } if output.starts_with("[call §3§ / result §4§]\nfn main()")
     ));
 
-    // Reduce §4§ (only the tool result): ToolCall §3§ stays valid and §4§ becomes placeholder.
+    // Reduce §4§ and §2-3§: active context stays completely unchanged
+    // (preserving KV prompt cache and tool_use/tool_result pairing), while
+    // Organizer's `snapshot_raw_range` replaces §2-4§ with a compact tombstone.
     let gen_before = runtime.generation();
     let reduce = CtxReduceTool::new(Arc::clone(&runtime));
     let res = reduce
@@ -605,34 +607,43 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
         .await
         .unwrap();
     assert_eq!(res.value().reduced, vec![4]);
-    assert!(runtime.generation() > gen_before);
+    assert_eq!(runtime.generation(), gen_before);
 
-    let after_result_reduce = runtime.project("sess-p", &canonical, None);
-    assert!(matches!(
-        &after_result_reduce[3],
-        Message::ToolCall { call_id, .. } if call_id == "c1"
-    ));
-    assert!(matches!(
-        &after_result_reduce[4],
-        Message::ToolCallResult { output, .. } if output == "[§4§ reduced — use ctx_expand to restore]"
-    ));
-
-    // Reduce §2§ and §3§: §2§, §3§, and paired §4§ collapse together into one tombstone!
     reduce
         .call(CtxReduceArgs {
             paragraphs: ParagraphSpec::Text("2-3".to_owned()),
         })
         .await
         .unwrap();
-    let after_pair_reduce = runtime.project("sess-p", &canonical, None);
-    assert_eq!(after_pair_reduce.len(), 4); // sys, §1§, tombstone(§2-4§), §5§
+
+    // Live projected context is untouched.
+    let after_reduce = runtime.project("sess-p", &canonical, None);
+    assert_eq!(after_reduce.len(), 6);
     assert!(matches!(
-        &after_pair_reduce[2],
-        Message::User(u) if u.text() == "[§2-4§ reduced — use ctx_expand to restore]"
+        &after_reduce[3],
+        Message::ToolCall { call_id, .. } if call_id == "c1"
     ));
     assert!(matches!(
-        &after_pair_reduce[3],
-        Message::Assistant(t) if t == "§5§ done reading"
+        &after_reduce[4],
+        Message::ToolCallResult { output, .. } if output.starts_with("[call §3§ / result §4§]\nfn main()")
+    ));
+
+    // Organizer input slice replaces §2-4§ with one compact tombstone.
+    let snapshot = runtime
+        .snapshot_raw_range("sess-p", &canonical, None)
+        .expect("raw snapshot");
+    assert_eq!(snapshot.items.len(), 3); // §1§, tombstone(§2-4§), §5§
+    assert!(matches!(
+        &snapshot.items[0],
+        crate::session_state::OrganizerItem::Message(1, Message::User(u)) if u.text() == "first question"
+    ));
+    assert!(matches!(
+        &snapshot.items[1],
+        crate::session_state::OrganizerItem::Reduced(t) if t == "[§2-4§ reduced — use ctx_expand to restore]"
+    ));
+    assert!(matches!(
+        &snapshot.items[2],
+        crate::session_state::OrganizerItem::Message(5, Message::Assistant(t)) if t == "done reading"
     ));
 
     // ctx_expand recovers the exact original text of §2-4§ from SQLite.
@@ -649,7 +660,8 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
     assert!(expanded.value().paragraphs[2].was_reduced);
 
     // Simulating `--resume` with a fresh SessionRuntime on the same SQLite DB
-    // preserves existing §1..§5, keeps §2-4§ reduced, and assigns §6§ to the next message.
+    // preserves existing §1..§5, keeps §2-4§ reduced for Organizer snapshots,
+    // and assigns §6§ to the next message.
     let resumed = Arc::new(
         SessionRuntime::new(db, recall, MagicContextConfig::default(), "/repo/a").unwrap(),
     );
@@ -660,9 +672,73 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
         resumed_proj.last(),
         Some(Message::User(u)) if u.text() == "§6§ follow-up after resume"
     ));
-    assert!(resumed_proj
-        .iter()
-        .any(|m| matches!(m, Message::User(u) if u.text() == "[§2-4§ reduced — use ctx_expand to restore]")));
+    let resumed_snap = resumed
+        .snapshot_raw_range("sess-p", &extended, None)
+        .expect("resumed snapshot");
+    assert!(resumed_snap.items.iter().any(|item| matches!(
+        item,
+        crate::session_state::OrganizerItem::Reduced(t) if t == "[§2-4§ reduced — use ctx_expand to restore]"
+    )));
+}
+
+#[tokio::test]
+async fn ctx_search_supports_category_only_and_browse_all() {
+    use h_core::tool::TypedTool;
+
+    use crate::tools::memory::{CtxSearchArgs, CtxSearchTool};
+
+    let db = Db::open_in_memory().unwrap();
+    let recall = RecallEngine::new(db.clone(), MemoryConfig::default()).unwrap();
+
+    let arch = recall
+        .write_memory(NewMemory {
+            category: MemoryCategory::Architecture,
+            scope_path: "/repo/a".to_owned(),
+            summary: "SQLite WAL layout".to_owned(),
+            content: "Uses ~/.h/h.db in WAL mode.".to_owned(),
+            importance: 8.0,
+        })
+        .await
+        .unwrap();
+    let pref = recall
+        .write_memory(NewMemory {
+            category: MemoryCategory::Preferences,
+            scope_path: "/repo/a".to_owned(),
+            summary: "Concise Chinese replies".to_owned(),
+            content: "Keep responses concise.".to_owned(),
+            importance: 6.0,
+        })
+        .await
+        .unwrap();
+    db.archive_memories(&[pref.id]).unwrap();
+
+    let search = CtxSearchTool::new(recall, "/repo/a");
+
+    // Category-only query works without keywords/id.
+    let by_cat = search
+        .call(CtxSearchArgs {
+            keywords: None,
+            id: None,
+            category: Some(MemoryCategory::Architecture),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_cat.value().results.len(), 1);
+    assert_eq!(by_cat.value().results[0].id, arch.id);
+
+    // Empty filters list all in-scope + global PREFERENCES (including archived, restoring them).
+    let all = search
+        .call(CtxSearchArgs {
+            keywords: Some("   ".to_owned()),
+            id: None,
+            category: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(all.value().results.len(), 2);
+    assert!(!db.get_memory(pref.id).unwrap().unwrap().archived);
 }
 
 const SAMPLE_ORGANIZER_XML: &str = r#"<output>

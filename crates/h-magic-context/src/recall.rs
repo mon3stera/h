@@ -259,6 +259,60 @@ impl RecallEngine {
         Ok(hits)
     }
 
+    /// Lists both active and archived memories in `scope_path` (+ global
+    /// `PREFERENCES`), optionally filtered by `category`, ranked by current
+    /// memory score descending. Used when `ctx_search` is called with only
+    /// `category` (or no `keywords`/`id`) to browse memories.
+    pub fn list(
+        &self,
+        scope_path: &str,
+        category: Option<MemoryCategory>,
+        limit: usize,
+        record_hits: bool,
+    ) -> anyhow::Result<Vec<RecallHit>> {
+        let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
+        let now = Utc::now();
+        let params = ScoringParams::from(&self.config);
+        let records = self.db.list_for_scope(scope_path, category)?;
+
+        let mut scored: Vec<(f64, MemoryRecord)> = records
+            .into_iter()
+            .map(|rec| {
+                let s = score_memory(
+                    rec.importance,
+                    rec.hit_count,
+                    rec.last_hit_at,
+                    now,
+                    rec.category,
+                    &params,
+                );
+                (s, rec)
+            })
+            .collect();
+        scored.sort_by(|(sa, ra), (sb, rb)| sb.total_cmp(sa).then_with(|| ra.id.cmp(&rb.id)));
+        scored.truncate(limit);
+
+        let hit_ids: Vec<i64> = scored.iter().map(|(_, r)| r.id).collect();
+        if record_hits && !hit_ids.is_empty() {
+            self.db.record_recall_hits(&hit_ids, now)?;
+        }
+
+        Ok(scored
+            .into_iter()
+            .map(|(rank_score, rec)| RecallHit {
+                id: rec.id,
+                category: rec.category,
+                scope_path: rec.scope_path,
+                summary: rec.summary,
+                content: rec.content,
+                importance: rec.importance,
+                hit_count: rec.hit_count + u64::from(record_hits),
+                was_archived: rec.archived,
+                rank_score,
+            })
+            .collect())
+    }
+
     /// Builds `<project_memories>` for automatic injection at session startup
     /// or compartment swap-in:
     /// - Pulls active project + global `PREFERENCES` memories

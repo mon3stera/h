@@ -226,11 +226,18 @@ impl TypedTool for CtxSearchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Recall persistent memories (returning full content) by `keywords` or exact `id`. Searches both active and archived memories; recalling an archived memory automatically restores it to active status. Always call this before `ctx_memory`."
+        "Recall persistent memories (returning full content) by `keywords`, exact `id`, `category`, or omit all filters to list top memories in scope. Searches both active and archived memories; recalling an archived memory automatically restores it to active status. Always call this before `ctx_memory`."
     }
 
     async fn call(&self, args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {
-        let (label, results) = match (args.id, args.keywords.as_deref()) {
+        let limit = args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+        let trimmed_keywords = args
+            .keywords
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (label, results) = match (args.id, trimmed_keywords) {
             (Some(id), _) => {
                 let hits = self
                     .recall
@@ -242,18 +249,18 @@ impl TypedTool for CtxSearchTool {
             (None, Some(keywords)) => {
                 let hits = self
                     .recall
-                    .search(
-                        &self.scope_path,
-                        keywords,
-                        args.category,
-                        args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
-                        true,
-                    )
+                    .search(&self.scope_path, keywords, args.category, limit, true)
                     .await?;
-                (keywords.trim().to_owned(), hits)
+                (keywords.to_owned(), hits)
             }
             (None, None) => {
-                anyhow::bail!("ctx_search requires either `keywords` or `id`");
+                let hits = self
+                    .recall
+                    .list(&self.scope_path, args.category, limit, true)?;
+                let label = args
+                    .category
+                    .map_or_else(|| "all".to_owned(), |cat| cat.as_str().to_owned());
+                (label, hits)
             }
         };
 
@@ -472,10 +479,25 @@ fn search_target(call: &ToolCall) -> Option<String> {
     if let Some(id) = call.arguments().get("id").and_then(Value::as_i64) {
         return Some(format!("#{id}"));
     }
-    call.arguments()
+    let keywords = call
+        .arguments()
         .get("keywords")
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let category = call
+        .arguments()
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (keywords, category) {
+        (Some(kw), Some(cat)) => Some(format!("{kw} [{cat}]")),
+        (Some(kw), None) => Some(kw.to_owned()),
+        (None, Some(cat)) => Some(cat.to_owned()),
+        (None, None) => Some("all".to_owned()),
+    }
 }
 
 fn id_target(call: &ToolCall) -> Option<String> {

@@ -7,7 +7,7 @@ use tiktoken_rs::o200k_base_singleton;
 
 use crate::{
     recall::xml_escape,
-    session_state::{RawSnapshot, SessionRuntime},
+    session_state::{OrganizerItem, RawSnapshot, SessionRuntime},
 };
 
 pub const ORGANIZER_CONTRACT: &str = "\
@@ -341,7 +341,7 @@ async fn build_organizer_messages(
 
     // 2. `<project_memory>`: search live + archived memories matching this range
     //    without incrementing hit counts.
-    let query_seed = build_memory_query_seed(&snapshot.messages);
+    let query_seed = build_memory_query_seed(&snapshot.items);
     let mem_hits = if !query_seed.is_empty() {
         runtime
             .recall()
@@ -371,34 +371,40 @@ async fn build_organizer_messages(
 
     messages.push(Message::User(reference_section.into()));
 
-    // 3. Historical raw conversation range (reduced paragraphs already removed).
+    // 3. Historical raw conversation range (reduced paragraphs replaced with
+    //    compact tombstones).
     let mut transcript = format!(
         "<raw_conversation range=\"§{}-{}§\">\n",
         snapshot.start_seq, snapshot.end_seq
     );
-    for (seq, msg) in &snapshot.messages {
-        match msg {
-            Message::User(u) => {
-                transcript.push_str(&format!("[§{seq}§ USER]\n{}\n\n", u.display()));
+    for item in &snapshot.items {
+        match item {
+            OrganizerItem::Reduced(tombstone) => {
+                transcript.push_str(&format!("{tombstone}\n\n"));
             }
-            Message::Assistant(text) => {
-                transcript.push_str(&format!("[§{seq}§ ASSISTANT]\n{text}\n\n"));
-            }
-            Message::ToolCall {
-                name, arguments, ..
-            } => {
-                transcript.push_str(&format!("[§{seq}§ TOOL_CALL {name}]\n{arguments}\n\n"));
-            }
-            Message::ToolCallResult { output, .. } => {
-                // Cap individual huge raw tool dumps inside organizer input so
-                // the organizer itself never exceeds its own model window.
-                let body = truncate_chars(output, 16_000);
-                transcript.push_str(&format!("[§{seq}§ TOOL_RESULT]\n{body}\n\n"));
-            }
-            Message::Search(s) => {
-                transcript.push_str(&format!("[§{seq}§ SEARCH]\n{:?}\n\n", s.action()));
-            }
-            _ => {}
+            OrganizerItem::Message(seq, msg) => match msg {
+                Message::User(u) => {
+                    transcript.push_str(&format!("[§{seq}§ USER]\n{}\n\n", u.display()));
+                }
+                Message::Assistant(text) => {
+                    transcript.push_str(&format!("[§{seq}§ ASSISTANT]\n{text}\n\n"));
+                }
+                Message::ToolCall {
+                    name, arguments, ..
+                } => {
+                    transcript.push_str(&format!("[§{seq}§ TOOL_CALL {name}]\n{arguments}\n\n"));
+                }
+                Message::ToolCallResult { output, .. } => {
+                    // Cap individual huge raw tool dumps inside organizer input so
+                    // the organizer itself never exceeds its own model window.
+                    let body = truncate_chars(output, 16_000);
+                    transcript.push_str(&format!("[§{seq}§ TOOL_RESULT]\n{body}\n\n"));
+                }
+                Message::Search(s) => {
+                    transcript.push_str(&format!("[§{seq}§ SEARCH]\n{:?}\n\n", s.action()));
+                }
+                _ => {}
+            },
         }
     }
     transcript.push_str("</raw_conversation>\n\nProduce the <output> XML now.");
@@ -407,9 +413,12 @@ async fn build_organizer_messages(
     messages
 }
 
-fn build_memory_query_seed(messages: &[(i64, Message)]) -> String {
+fn build_memory_query_seed(items: &[OrganizerItem]) -> String {
     let mut seed = String::new();
-    for (_, msg) in messages {
+    for item in items {
+        let OrganizerItem::Message(_, msg) = item else {
+            continue;
+        };
         let piece = match msg {
             Message::User(u) => u.text(),
             Message::Assistant(t) => t.clone(),

@@ -29,12 +29,20 @@ use crate::{
     recall::RecallEngine,
 };
 
-/// A non-reduced raw conversation slice ready to feed into the Organizer.
+/// One item inside the Organizer's `<raw_conversation>` input slice.
+#[derive(Clone, Debug)]
+pub enum OrganizerItem {
+    Message(i64, Message),
+    Reduced(String),
+}
+
+/// A raw conversation slice ready to feed into the Organizer, with paragraphs
+/// marked via `ctx_reduce` replaced by compact tombstones.
 #[derive(Clone, Debug)]
 pub struct RawSnapshot {
     pub start_seq: i64,
     pub end_seq: i64,
-    pub messages: Vec<(i64, Message)>,
+    pub items: Vec<OrganizerItem>,
 }
 
 struct ActiveSession {
@@ -228,8 +236,9 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// Marks the requested paragraph numbers as reduced in memory and SQLite,
-    /// bumping the projection generation so token counts refresh immediately.
+    /// Marks the requested paragraph numbers as reduced in memory and SQLite so
+    /// the Organizer replaces them with compact tombstones during compaction.
+    /// Does not mutate the active conversation context (preserving KV cache).
     pub fn reduce_paragraphs(&self, seqs: &[i64]) -> anyhow::Result<(String, Vec<i64>)> {
         let mut guard = self.inner.lock();
         anyhow::ensure!(
@@ -250,7 +259,6 @@ impl SessionRuntime {
             for &seq in &valid {
                 guard.reduced.insert(seq);
             }
-            self.bump_generation();
         }
 
         Ok((session_id, valid))
@@ -347,7 +355,8 @@ impl SessionRuntime {
         let start_seq = items[0].0;
         let end_seq = items[cut_len - 1].0;
 
-        // Build reduced tool-call pairing so reduced calls exclude their results too.
+        // Build reduced tool-call pairing so reduced calls also collapse their
+        // results inside the Organizer's input slice.
         let reduced_call_ids: HashSet<&str> = items[..cut_len]
             .iter()
             .filter_map(|(seq, _, msg)| match msg {
@@ -358,30 +367,39 @@ impl SessionRuntime {
             })
             .collect();
 
-        let messages: Vec<(i64, Message)> = items[..cut_len]
-            .iter()
-            .filter(|(seq, _, msg)| {
-                if guard.reduced.contains(seq) {
-                    return false;
-                }
-                if let Message::ToolCallResult { call_id, .. } = msg
-                    && reduced_call_ids.contains(call_id.as_str())
-                {
-                    return false;
-                }
-                true
-            })
-            .map(|(seq, _, msg)| (*seq, (*msg).clone()))
-            .collect();
+        let mut organizer_items: Vec<OrganizerItem> = Vec::with_capacity(cut_len);
+        let mut pending_reduced: Vec<i64> = Vec::new();
+        let flush_reduced = |pending: &mut Vec<i64>, out: &mut Vec<OrganizerItem>| {
+            if !pending.is_empty() {
+                out.push(OrganizerItem::Reduced(format_reduced_tombstone(pending)));
+                pending.clear();
+            }
+        };
 
-        if messages.is_empty() {
+        for (seq, _, msg) in &items[..cut_len] {
+            let is_reduced = guard.reduced.contains(seq)
+                || matches!(
+                    msg,
+                    Message::ToolCallResult { call_id, .. }
+                        if reduced_call_ids.contains(call_id.as_str())
+                );
+            if is_reduced {
+                pending_reduced.push(*seq);
+                continue;
+            }
+            flush_reduced(&mut pending_reduced, &mut organizer_items);
+            organizer_items.push(OrganizerItem::Message(*seq, (*msg).clone()));
+        }
+        flush_reduced(&mut pending_reduced, &mut organizer_items);
+
+        if organizer_items.is_empty() {
             return None;
         }
 
         Some(RawSnapshot {
             start_seq,
             end_seq,
-            messages,
+            items: organizer_items,
         })
     }
 
@@ -524,14 +542,16 @@ impl ContextProjector for SessionRuntime {
         }
 
         // 4. Active raw tail (`seq > compacted_until_seq`).
+        //    Note: `ctx_reduce` ONLY replaces paragraphs inside the Organizer's
+        //    input slice (`snapshot_raw_range`), never mutating the live active
+        //    context here so KV prompt caching and tool_use/tool_result pairing
+        //    remain 100% intact.
         let compacted_until = state.compacted_until_seq;
         let tail_slice = &canonical[system_end..];
 
-        // Index ToolCall call_id -> paragraph seq, and track reduced ToolCalls
-        // so their paired ToolCallResult collapses with them cleanly.
+        // Index ToolCall call_id -> paragraph seq for `[call §M§ / result §N§]`
+        // labeling on tool outputs.
         let mut call_id_to_seq: HashMap<&str, i64> = HashMap::new();
-        let mut reduced_call_ids: HashSet<&str> = HashSet::new();
-
         for (offset, msg) in tail_slice.iter().enumerate() {
             let idx = system_end + offset;
             let Some(seq) = state.canonical_to_seq.get(idx).copied().flatten() else {
@@ -542,20 +562,8 @@ impl ContextProjector for SessionRuntime {
             }
             if let Message::ToolCall { call_id, .. } = msg {
                 call_id_to_seq.insert(call_id.as_str(), seq);
-                if state.reduced.contains(&seq) {
-                    reduced_call_ids.insert(call_id.as_str());
-                }
             }
         }
-
-        let mut pending_reduced: Vec<i64> = Vec::new();
-        let flush_reduced = |pending: &mut Vec<i64>, out: &mut Vec<Message>| {
-            if !pending.is_empty() {
-                let tombstone = format_reduced_tombstone(pending);
-                out.push(Message::User(tombstone.into()));
-                pending.clear();
-            }
-        };
 
         for (offset, msg) in tail_slice.iter().enumerate() {
             let idx = system_end + offset;
@@ -572,7 +580,7 @@ impl ContextProjector for SessionRuntime {
                         .flatten()
                         .next()
                         .is_none_or(|&prev_seq| prev_seq >= compacted_until);
-                    if in_tail && pending_reduced.is_empty() {
+                    if in_tail {
                         out.push(msg.clone());
                     }
                     continue;
@@ -587,18 +595,8 @@ impl ContextProjector for SessionRuntime {
                 continue;
             }
 
-            let is_reduced = state.reduced.contains(&seq);
-
             match msg {
-                Message::ToolCall { call_id, .. } => {
-                    if is_reduced {
-                        pending_reduced.push(seq);
-                        continue;
-                    }
-                    // Only emit a ToolCall if it is NOT orphaned by an earlier
-                    // reduction; keep it verbatim for provider schema validity.
-                    let _ = call_id;
-                    flush_reduced(&mut pending_reduced, &mut out);
+                Message::ToolCall { .. } | Message::Search(_) => {
                     out.push(msg.clone());
                 }
                 Message::ToolCallResult {
@@ -606,15 +604,7 @@ impl ContextProjector for SessionRuntime {
                     output,
                     summary,
                 } => {
-                    if reduced_call_ids.contains(call_id.as_str()) {
-                        // Paired ToolCall was reduced; collapse together.
-                        pending_reduced.push(seq);
-                        continue;
-                    }
-                    flush_reduced(&mut pending_reduced, &mut out);
-                    let rendered = if is_reduced {
-                        format!("[§{seq}§ reduced — use ctx_expand to restore]")
-                    } else if let Some(&call_seq) = call_id_to_seq.get(call_id.as_str()) {
+                    let rendered = if let Some(&call_seq) = call_id_to_seq.get(call_id.as_str()) {
                         format!("[call §{call_seq}§ / result §{seq}§]\n{output}")
                     } else {
                         format!("[§{seq}§]\n{output}")
@@ -626,19 +616,9 @@ impl ContextProjector for SessionRuntime {
                     });
                 }
                 Message::User(input) => {
-                    if is_reduced {
-                        pending_reduced.push(seq);
-                        continue;
-                    }
-                    flush_reduced(&mut pending_reduced, &mut out);
                     out.push(Message::User(prefix_user_input(input, seq)));
                 }
                 Message::Assistant(text) => {
-                    if is_reduced {
-                        pending_reduced.push(seq);
-                        continue;
-                    }
-                    flush_reduced(&mut pending_reduced, &mut out);
                     let prefixed = if text.starts_with(&format!("§{seq}§")) {
                         text.clone()
                     } else {
@@ -646,19 +626,9 @@ impl ContextProjector for SessionRuntime {
                     };
                     out.push(Message::Assistant(prefixed));
                 }
-                Message::Search(_) => {
-                    if is_reduced {
-                        pending_reduced.push(seq);
-                        continue;
-                    }
-                    flush_reduced(&mut pending_reduced, &mut out);
-                    out.push(msg.clone());
-                }
                 Message::System(_) | Message::Reasoning(_) | Message::Compaction(_) => {}
             }
         }
-
-        flush_reduced(&mut pending_reduced, &mut out);
 
         if let Some(buf) = streaming_buf
             && !buf.trim().is_empty()

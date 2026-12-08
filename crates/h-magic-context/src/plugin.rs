@@ -47,7 +47,7 @@ pub const PARAGRAPH_POLICY_PROMPT: &str = "\
 <paragraph_control>
 Every conversation message (user prompts, assistant replies, tool calls, and tool outputs) carries a session-local monotonic paragraph number formatted as `§N§` (for tool outputs, `[call §M§ / result §N§]`). All original paragraphs are persisted in SQLite.
 
-- Call `ctx_reduce` with paragraph numbers or ranges (e.g. `\"1, 2, 4-10\"`) whenever earlier exploration, verbose logs, failed attempts, or superseded tool outputs are no longer needed. Reduced paragraphs are collapsed to a compact placeholder and excluded from future context compaction.
+- Call `ctx_reduce` with paragraph numbers or ranges (e.g. `\"1, 2, 4-10\"`) whenever earlier exploration, verbose logs, failed attempts, or superseded tool outputs are no longer needed. Reduced paragraphs are replaced with a compact tombstone in the Organizer's compaction input (without mutating the current live context), keeping future Compartments clean while preserving prompt cache.
 - Call `ctx_expand` with paragraph numbers or ranges (e.g. `\"1\"` or `\"4-10\"`) whenever you need the verbatim original content of any reduced or compacted paragraph.
 - Do not prefix your own replies with `§N§`; numbers are assigned automatically.
 </paragraph_control>";
