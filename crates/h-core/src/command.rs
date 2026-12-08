@@ -120,15 +120,6 @@ impl Command {
         }
     }
 
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::Clear => "start a new session",
-            Self::Compact => "compact this session",
-            Self::Dream => "verify and promote session facts",
-            Self::Effort(_) => "change thinking effort",
-        }
-    }
-
     pub fn matching(input: &str) -> Vec<CommandChoice> {
         if !input.starts_with('/') || input.contains('\n') || input.contains('\r') {
             return Vec::new();
