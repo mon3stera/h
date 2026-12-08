@@ -152,7 +152,7 @@ impl TypedTool for CtxReduceTool {
     }
 
     fn description(&self) -> &'static str {
-        "Mark specified paragraph numbers or ranges (`§N§`, e.g. `\"1, 2, 4-10\"`) as reduced so they are replaced with a compact tombstone in the Organizer's input during future Compartment compaction. Does not alter the live active context (preserving prompt cache); original text stays stored in SQLite and can be restored anytime via `ctx_expand`."
+        "Mark specified paragraph numbers or ranges (`§N§`, e.g. `\"1, 2, 4-10\"`) as reduced so they are omitted directly from the Organizer's input during future Compartment compaction. Does not alter the live active context (preserving prompt cache); original text stays stored in SQLite and can be restored anytime via `ctx_expand`."
     }
 
     async fn call(&self, args: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {

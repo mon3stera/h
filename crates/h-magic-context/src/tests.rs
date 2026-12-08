@@ -628,22 +628,18 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
         Message::ToolCallResult { output, .. } if output.starts_with("[call §3§ / result §4§]\nfn main()")
     ));
 
-    // Organizer input slice replaces §2-4§ with one compact tombstone.
+    // Organizer input slice directly omits reduced paragraphs §2-4§.
     let snapshot = runtime
         .snapshot_raw_range("sess-p", &canonical, None)
         .expect("raw snapshot");
-    assert_eq!(snapshot.items.len(), 3); // §1§, tombstone(§2-4§), §5§
+    assert_eq!(snapshot.messages.len(), 2); // §1§ and §5§ only
     assert!(matches!(
-        &snapshot.items[0],
-        crate::session_state::OrganizerItem::Message(1, Message::User(u)) if u.text() == "first question"
+        &snapshot.messages[0],
+        (1, Message::User(u)) if u.text() == "first question"
     ));
     assert!(matches!(
-        &snapshot.items[1],
-        crate::session_state::OrganizerItem::Reduced(t) if t == "[§2-4§ reduced — use ctx_expand to restore]"
-    ));
-    assert!(matches!(
-        &snapshot.items[2],
-        crate::session_state::OrganizerItem::Message(5, Message::Assistant(t)) if t == "done reading"
+        &snapshot.messages[1],
+        (5, Message::Assistant(t)) if t == "done reading"
     ));
 
     // ctx_expand recovers the exact original text of §2-4§ from SQLite.
@@ -660,7 +656,7 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
     assert!(expanded.value().paragraphs[2].was_reduced);
 
     // Simulating `--resume` with a fresh SessionRuntime on the same SQLite DB
-    // preserves existing §1..§5, keeps §2-4§ reduced for Organizer snapshots,
+    // preserves existing §1..§5, keeps §2-4§ omitted from Organizer snapshots,
     // and assigns §6§ to the next message.
     let resumed = Arc::new(
         SessionRuntime::new(db, recall, MagicContextConfig::default(), "/repo/a").unwrap(),
@@ -675,10 +671,8 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
     let resumed_snap = resumed
         .snapshot_raw_range("sess-p", &extended, None)
         .expect("resumed snapshot");
-    assert!(resumed_snap.items.iter().any(|item| matches!(
-        item,
-        crate::session_state::OrganizerItem::Reduced(t) if t == "[§2-4§ reduced — use ctx_expand to restore]"
-    )));
+    let seqs: Vec<i64> = resumed_snap.messages.iter().map(|(s, _)| *s).collect();
+    assert_eq!(seqs, vec![1, 5, 6]);
 }
 
 #[tokio::test]

@@ -29,20 +29,13 @@ use crate::{
     recall::RecallEngine,
 };
 
-/// One item inside the Organizer's `<raw_conversation>` input slice.
-#[derive(Clone, Debug)]
-pub enum OrganizerItem {
-    Message(i64, Message),
-    Reduced(String),
-}
-
 /// A raw conversation slice ready to feed into the Organizer, with paragraphs
-/// marked via `ctx_reduce` replaced by compact tombstones.
+/// marked via `ctx_reduce` omitted.
 #[derive(Clone, Debug)]
 pub struct RawSnapshot {
     pub start_seq: i64,
     pub end_seq: i64,
-    pub items: Vec<OrganizerItem>,
+    pub messages: Vec<(i64, Message)>,
 }
 
 struct ActiveSession {
@@ -237,8 +230,8 @@ impl SessionRuntime {
     }
 
     /// Marks the requested paragraph numbers as reduced in memory and SQLite so
-    /// the Organizer replaces them with compact tombstones during compaction.
-    /// Does not mutate the active conversation context (preserving KV cache).
+    /// the Organizer omits them during compaction. Does not mutate the active
+    /// conversation context (preserving KV cache).
     pub fn reduce_paragraphs(&self, seqs: &[i64]) -> anyhow::Result<(String, Vec<i64>)> {
         let mut guard = self.inner.lock();
         anyhow::ensure!(
@@ -355,8 +348,8 @@ impl SessionRuntime {
         let start_seq = items[0].0;
         let end_seq = items[cut_len - 1].0;
 
-        // Build reduced tool-call pairing so reduced calls also collapse their
-        // results inside the Organizer's input slice.
+        // Build reduced tool-call pairing so reduced calls also omit their
+        // paired results from the Organizer's input slice.
         let reduced_call_ids: HashSet<&str> = items[..cut_len]
             .iter()
             .filter_map(|(seq, _, msg)| match msg {
@@ -367,39 +360,26 @@ impl SessionRuntime {
             })
             .collect();
 
-        let mut organizer_items: Vec<OrganizerItem> = Vec::with_capacity(cut_len);
-        let mut pending_reduced: Vec<i64> = Vec::new();
-        let flush_reduced = |pending: &mut Vec<i64>, out: &mut Vec<OrganizerItem>| {
-            if !pending.is_empty() {
-                out.push(OrganizerItem::Reduced(format_reduced_tombstone(pending)));
-                pending.clear();
-            }
-        };
-
-        for (seq, _, msg) in &items[..cut_len] {
-            let is_reduced = guard.reduced.contains(seq)
-                || matches!(
-                    msg,
-                    Message::ToolCallResult { call_id, .. }
-                        if reduced_call_ids.contains(call_id.as_str())
-                );
-            if is_reduced {
-                pending_reduced.push(*seq);
-                continue;
-            }
-            flush_reduced(&mut pending_reduced, &mut organizer_items);
-            organizer_items.push(OrganizerItem::Message(*seq, (*msg).clone()));
-        }
-        flush_reduced(&mut pending_reduced, &mut organizer_items);
-
-        if organizer_items.is_empty() {
-            return None;
-        }
+        let messages: Vec<(i64, Message)> = items[..cut_len]
+            .iter()
+            .filter(|(seq, _, msg)| {
+                if guard.reduced.contains(seq) {
+                    return false;
+                }
+                if let Message::ToolCallResult { call_id, .. } = msg
+                    && reduced_call_ids.contains(call_id.as_str())
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|(seq, _, msg)| (*seq, (*msg).clone()))
+            .collect();
 
         Some(RawSnapshot {
             start_seq,
             end_seq,
-            items: organizer_items,
+            messages,
         })
     }
 
@@ -685,37 +665,6 @@ fn prefix_user_input(input: &UserInput, seq: i64) -> UserInput {
         }
     }
     UserInput::new(parts)
-}
-
-/// Formats a list of reduced paragraph numbers into a compact tombstone such as
-/// `[§4-10§ reduced — use ctx_expand to restore]` or
-/// `[§2§, §4-6§ reduced — use ctx_expand to restore]`.
-pub fn format_reduced_tombstone(seqs: &[i64]) -> String {
-    let mut sorted = seqs.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-
-    let mut runs: Vec<(i64, i64)> = Vec::new();
-    for seq in sorted {
-        match runs.last_mut() {
-            Some((_, end)) if seq == *end + 1 => *end = seq,
-            _ => runs.push((seq, seq)),
-        }
-    }
-
-    let formatted = runs
-        .into_iter()
-        .map(|(start, end)| {
-            if start == end {
-                format!("§{start}§")
-            } else {
-                format!("§{start}-{end}§")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    format!("[{formatted} reduced — use ctx_expand to restore]")
 }
 
 fn estimate_message_tokens(tokenizer: &tiktoken_rs::CoreBPE, msg: &Message) -> usize {
