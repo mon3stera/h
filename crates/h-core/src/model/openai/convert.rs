@@ -398,6 +398,23 @@ pub(super) fn cache_write_tokens(event: &Value) -> Option<usize> {
 pub(super) fn patch(v: &mut Value) {
     match v {
         Value::Object(obj) => {
+            // Some OpenAI-compatible gateways omit `sequence_number` on
+            // `response.*` stream events and `logprobs` on text delta/done
+            // events, both of which `async-openai` requires during
+            // deserialization.
+            if let Some(kind) = obj.get("type").and_then(Value::as_str).map(str::to_owned) {
+                if kind.starts_with("response.") && !obj.contains_key("sequence_number") {
+                    obj.insert("sequence_number".to_string(), json!(0));
+                }
+                if matches!(
+                    kind.as_str(),
+                    "response.output_text.delta" | "response.output_text.done"
+                ) && !obj.contains_key("logprobs")
+                {
+                    obj.insert("logprobs".to_string(), json!([]));
+                }
+            }
+
             if obj.contains_key("text") && !obj.contains_key("annotations") {
                 obj.insert("annotations".to_string(), json!([]));
             }

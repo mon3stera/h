@@ -355,3 +355,125 @@ fn completed_events_without_usage_leave_the_signal_without_one() {
         }
     ));
 }
+
+#[test]
+fn patch_fills_missing_sequence_number_and_logprobs_for_gateway_events() {
+    let raw_events = vec![
+        json!({
+            "type": "response.created",
+            "response": {
+                "id": "resp_1",
+                "created_at": 1796708018,
+                "model": "gemini-4-neon",
+                "object": "response",
+                "output": [],
+                "parallel_tool_calls": true,
+                "tool_choice": "auto",
+                "tools": [],
+                "status": "in_progress"
+            }
+        }),
+        json!({
+            "type": "response.in_progress",
+            "response": {
+                "id": "resp_1",
+                "created_at": 1796708018,
+                "model": "gemini-4-neon",
+                "object": "response",
+                "output": [],
+                "status": "in_progress"
+            }
+        }),
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "in_progress",
+                "content": []
+            }
+        }),
+        json!({
+            "type": "response.content_part.added",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "part": { "type": "output_text", "text": "", "annotations": [] }
+        }),
+        json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "OK"
+        }),
+        json!({
+            "type": "response.output_text.done",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "text": "OK"
+        }),
+        json!({
+            "type": "response.content_part.done",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "part": { "type": "output_text", "text": "OK", "annotations": [] }
+        }),
+        json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "output_index": 1,
+            "delta": "{}"
+        }),
+        json!({
+            "type": "response.function_call_arguments.done",
+            "item_id": "fc_1",
+            "output_index": 1,
+            "arguments": "{}"
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "sequence_number": 7,
+            "item": {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "get_time",
+                "status": "completed",
+                "arguments": "{}"
+            }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "created_at": 1796708018,
+                "metadata": {},
+                "model": "gemini-4-neon",
+                "object": "response",
+                "output": [],
+                "status": "completed",
+                "text": {},
+                "usage": {
+                    "input_tokens": 100,
+                    "input_tokens_details": { "cached_tokens": 0 },
+                    "output_tokens": 10,
+                    "output_tokens_details": { "reasoning_tokens": 4 },
+                    "total_tokens": 110
+                }
+            }
+        }),
+    ];
+
+    for mut raw in raw_events {
+        crate::model::openai::convert::patch(&mut raw);
+        let event: ResponseStreamEvent = serde_json::from_value(raw.clone())
+            .unwrap_or_else(|e| panic!("failed to deserialize patched event {raw}: {e}"));
+        let _ = OpenAIModel::signal(event).unwrap();
+    }
+}
