@@ -66,6 +66,7 @@ where
             call_id: call.id().as_str().to_owned(),
             output,
             summary: result.summary().cloned(),
+            images: result.images().to_vec(),
         });
 
         self.view_bus.broadcast(AgentViewEvent::Tool(
@@ -207,6 +208,7 @@ where
                     call_id: result.id().as_str().to_owned(),
                     output: result.clone().into_provider_output(),
                     summary: result.summary().cloned(),
+                    images: result.images().to_vec(),
                 };
 
                 metrics.push_output(message.clone());

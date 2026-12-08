@@ -208,13 +208,15 @@ impl Context {
         let mut messages = self.histories.clone();
 
         for frozen in &self.tool_compaction.frozen_outputs {
-            let Some(Message::ToolCallResult { output, .. }) = messages.get_mut(frozen.index)
+            let Some(Message::ToolCallResult { output, images, .. }) =
+                messages.get_mut(frozen.index)
             else {
                 debug_assert!(false, "frozen output must reference a tool result");
                 continue;
             };
 
             output.clone_from(&frozen.content);
+            images.clear();
         }
 
         let Some(boundary) = messages

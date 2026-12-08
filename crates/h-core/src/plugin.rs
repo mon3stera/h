@@ -21,9 +21,9 @@ use crate::context::{
 use crate::interaction::Bridge;
 use crate::skill::Registry as SkillRegistry;
 use crate::tool::{
-    AskPresenter, AskTool, BashPresenter, BashTool, EditPresenter, EditTool, FetchPresenter,
-    FetchTool, FileBufferStore, GrepPresenter, GrepTool, ReadFilePresenter, ReadFileTool, ToolSink,
-    WriteFilePresenter, WriteFileTool,
+    AskPresenter, AskTool, BashPresenter, BashTool, DisplayImagePresenter, DisplayImageTool,
+    EditPresenter, EditTool, FetchPresenter, FetchTool, FileBufferStore, GrepPresenter, GrepTool,
+    ReadFilePresenter, ReadFileTool, ToolSink, WriteFilePresenter, WriteFileTool,
 };
 
 /// Ordered buckets for startup system-prompt contributions.

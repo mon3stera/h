@@ -159,11 +159,13 @@ fn reasoning_items_are_replayed_before_their_tool_calls_and_results() {
             call_id: "call-1".to_owned(),
             output: "{\"content\":\"fn main() {}\"}".to_owned(),
             summary: None,
+            images: Vec::new(),
         },
         Message::ToolCallResult {
             call_id: "call-2".to_owned(),
             output: "{\"content\":\"pub mod agent;\"}".to_owned(),
             summary: None,
+            images: Vec::new(),
         },
     ];
 
@@ -179,6 +181,33 @@ fn reasoning_items_are_replayed_before_their_tool_calls_and_results() {
     assert_eq!(input[3]["call_id"], "call-1");
     assert_eq!(input[4]["type"], "function_call_output");
     assert_eq!(input[4]["call_id"], "call-2");
+}
+
+#[test]
+fn tool_call_results_with_images_emit_multimodal_function_call_output() {
+    let image = Image::new("image/png", [1, 2, 3], 64, 64).unwrap();
+    let messages = [Message::ToolCallResult {
+        call_id: "call-img".to_owned(),
+        output: r#"{"image":{"media_type":"image/png","width":64,"height":64}}"#.to_owned(),
+        summary: None,
+        images: vec![image],
+    }];
+
+    let input = OpenAIModel::input(&messages).unwrap();
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0]["type"], "function_call_output");
+    assert_eq!(input[0]["call_id"], "call-img");
+
+    let output = input[0]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[0]["type"], "input_text");
+    assert_eq!(output[1]["type"], "input_image");
+    assert!(
+        output[1]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
 }
 
 #[test]

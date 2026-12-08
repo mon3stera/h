@@ -22,6 +22,7 @@ fn seed_read_summary<P: Model>(agent: &mut Agent<P>) {
                     "lines": 1,
                 }),
             )),
+            images: Vec::new(),
         },
     ];
 }
@@ -402,6 +403,7 @@ async fn provider_stream_receives_the_compacted_projection() {
                     "lines": 200,
                 }),
             )),
+            images: Vec::new(),
         },
     ];
     agent

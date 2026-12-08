@@ -121,11 +121,11 @@ impl AnthropicModel {
         let text_tokens = tokenizer.count_ordinary(&serialized);
         let image_tokens = input
             .iter()
-            .filter_map(|message| match message {
-                Message::User(input) => Some(input.images()),
-                _ => None,
+            .flat_map(|message| match message {
+                Message::User(input) => input.images().collect::<Vec<_>>(),
+                Message::ToolCallResult { images, .. } => images.iter().collect::<Vec<_>>(),
+                _ => Vec::new(),
             })
-            .flatten()
             .map(|image| image.estimated_tokens())
             .sum::<usize>();
 

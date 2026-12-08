@@ -65,11 +65,13 @@ fn conversation_preserves_anthropic_reasoning_and_tool_order() {
             call_id: "call-1".to_owned(),
             output: "main result".to_owned(),
             summary: None,
+            images: Vec::new(),
         },
         Message::ToolCallResult {
             call_id: "call-2".to_owned(),
             output: "lib result".to_owned(),
             summary: None,
+            images: Vec::new(),
         },
     ];
 
@@ -100,6 +102,37 @@ fn conversation_preserves_anthropic_reasoning_and_tool_order() {
     };
     assert_eq!(results[0].fields["tool_use_id"], "call-1");
     assert_eq!(results[1].fields["tool_use_id"], "call-2");
+}
+
+#[test]
+fn tool_results_with_images_serialize_as_multimodal_content_blocks() {
+    let image = crate::input::Image::new("image/png", [1, 2, 3], 64, 64).unwrap();
+    let messages = [
+        Message::User("inspect screenshot".into()),
+        Message::ToolCall {
+            call_id: "call-img".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: r#"{"path":"shot.png"}"#.to_owned(),
+        },
+        Message::ToolCallResult {
+            call_id: "call-img".to_owned(),
+            output: r#"{"image":{"media_type":"image/png","width":64,"height":64}}"#.to_owned(),
+            summary: None,
+            images: vec![image],
+        },
+    ];
+
+    let (_, conversation) = conversation(&messages).unwrap();
+    let MessageContent::Blocks(results) = &conversation[2].content else {
+        panic!("tool results should use blocks");
+    };
+    assert_eq!(results[0].block_type, "tool_result");
+    let content = results[0].fields["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["type"], "base64");
+    assert_eq!(content[1]["source"]["media_type"], "image/png");
 }
 
 #[test]

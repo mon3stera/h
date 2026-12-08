@@ -127,6 +127,7 @@ fn rebroadcast_pairs_a_tool_call_with_its_result() {
             call_id: "call-1".to_owned(),
             output: json!({"stdout": "ok", "exit_code": 0}).to_string(),
             summary: None,
+            images: Vec::new(),
         },
     ]);
     adopt_core_tools(&mut agent);
@@ -162,6 +163,7 @@ fn rebroadcast_reads_a_persisted_error_back_as_a_failure() {
             call_id: "call-1".to_owned(),
             output: json!({"error": "command not found"}).to_string(),
             summary: None,
+            images: Vec::new(),
         },
     ]);
     adopt_core_tools(&mut agent);

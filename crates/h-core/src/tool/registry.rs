@@ -198,6 +198,7 @@ impl ToolRegistry {
                     output.value,
                     output.summary,
                 )
+                .with_images(output.images)
             }
             Err(error) => {
                 tracing::warn!(

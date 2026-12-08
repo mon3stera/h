@@ -58,12 +58,17 @@ fn completed_presents_successful_object_output() {
             "token": "must-not-leak",
         })),
         summary: None,
+        images: Vec::new(),
     };
     let presentation = DefaultPresenter.completed(&call, &result);
 
     assert!(matches!(presentation.status, ToolCallStatus::Succeeded));
-    let DisplayBlock::KeyValue { entries } = &presentation.blocks[0] else {
-        panic!("expected key-value output");
+    assert!(matches!(
+        &presentation.blocks[..],
+        [DisplayBlock::Summary(summary)] if summary == "Completed"
+    ));
+    let DisplayBlock::KeyValue { entries } = &presentation.detail_blocks[0] else {
+        panic!("expected key-value output in detail_blocks");
     };
     assert_eq!(entries[0].key, "status");
     assert_eq!(entries[1].key, "token");
@@ -99,6 +104,7 @@ fn completed_presents_failure_with_truncated_message() {
             message: "错误".repeat(MAX_ERROR_CHARS),
         },
         summary: None,
+        images: Vec::new(),
     };
     let presentation = DefaultPresenter.completed(&call, &result);
 
@@ -120,15 +126,16 @@ fn truncates_long_multiline_unicode_output_safely() {
         id: call.id.clone(),
         outcome: ToolCallOutcome::Success(Value::String(content)),
         summary: None,
+        images: Vec::new(),
     };
     let presentation = DefaultPresenter.completed(&call, &result);
 
     let DisplayBlock::TextOutput {
         content,
         truncated_lines,
-    } = &presentation.blocks[0]
+    } = &presentation.detail_blocks[0]
     else {
-        panic!("expected text output");
+        panic!("expected text output in detail_blocks");
     };
     assert!(content.ends_with("… [truncated]"));
     assert!(*truncated_lines > 0);

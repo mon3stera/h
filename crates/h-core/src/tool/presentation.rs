@@ -70,6 +70,16 @@ pub enum DisplayBlock {
         content: String,
         truncated_lines: usize,
     },
+    /// An image rendered inline in the terminal transcript (e.g. via Kitty
+    /// graphics protocol in Ghostty, with half-block fallback).
+    Image {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        width: u32,
+        height: u32,
+        max_rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]

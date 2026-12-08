@@ -42,6 +42,7 @@ fn tool_result(id: &str, summary: Summary) -> Message {
         call_id: id.to_owned(),
         output: "{}".to_owned(),
         summary: Some(summary),
+        images: Vec::new(),
     }
 }
 

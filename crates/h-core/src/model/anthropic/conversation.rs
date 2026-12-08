@@ -69,18 +69,46 @@ pub(super) fn conversation(
                 );
             }
             Message::ToolCallResult {
-                call_id, output, ..
-            } => append(
-                &mut messages,
-                Role::User,
-                vec![block(
-                    "tool_result",
-                    json!({
-                        "tool_use_id": call_id,
-                        "content": output,
-                    }),
-                )],
-            ),
+                call_id,
+                output,
+                images,
+                ..
+            } => {
+                let content = if images.is_empty() {
+                    json!(output)
+                } else {
+                    let mut blocks = Vec::with_capacity(1 + images.len());
+                    if !output.is_empty() {
+                        blocks.push(json!({
+                            "type": "text",
+                            "text": output,
+                        }));
+                    }
+                    for image in images {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.media_type(),
+                                "data": image.encoded(),
+                            },
+                        }));
+                    }
+                    json!(blocks)
+                };
+
+                append(
+                    &mut messages,
+                    Role::User,
+                    vec![block(
+                        "tool_result",
+                        json!({
+                            "tool_use_id": call_id,
+                            "content": content,
+                        }),
+                    )],
+                )
+            }
         }
     }
 

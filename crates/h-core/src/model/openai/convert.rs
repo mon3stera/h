@@ -193,13 +193,35 @@ impl OpenAIModel {
                 status: Some(OutputStatus::Completed),
             })),
             Message::ToolCallResult {
-                call_id, output, ..
-            } => InputItem::Item(Item::FunctionCallOutput(FunctionCallOutputItemParam {
                 call_id,
-                output: FunctionCallOutput::Text(output),
-                id: None,
-                status: Some(OutputStatus::Completed),
-            })),
+                output,
+                images,
+                ..
+            } => {
+                let output = if images.is_empty() {
+                    FunctionCallOutput::Text(output)
+                } else {
+                    let mut content = Vec::with_capacity(1 + images.len());
+                    if !output.is_empty() {
+                        content.push(InputContent::InputText(InputTextContent { text: output }));
+                    }
+                    for image in images {
+                        content.push(InputContent::InputImage(InputImageContent {
+                            detail: ImageDetail::Auto,
+                            file_id: None,
+                            image_url: Some(image.data_url()),
+                        }));
+                    }
+                    FunctionCallOutput::Content(content)
+                };
+
+                InputItem::Item(Item::FunctionCallOutput(FunctionCallOutputItemParam {
+                    call_id,
+                    output,
+                    id: None,
+                    status: Some(OutputStatus::Completed),
+                }))
+            }
             Message::Compaction(_) => {
                 unreachable!("compaction messages are expanded before item conversion")
             }
@@ -272,11 +294,11 @@ impl OpenAIModel {
     pub(super) fn estimate_messages(&self, messages: &[Message]) -> anyhow::Result<usize> {
         let (image_count, image_tokens) = messages
             .iter()
-            .filter_map(|message| match message {
-                Message::User(input) => Some(input.images()),
-                _ => None,
+            .flat_map(|message| match message {
+                Message::User(input) => input.images().collect::<Vec<_>>(),
+                Message::ToolCallResult { images, .. } => images.iter().collect::<Vec<_>>(),
+                _ => Vec::new(),
             })
-            .flatten()
             .fold((0_usize, 0_usize), |(count, tokens), image| {
                 (
                     count.saturating_add(1),
@@ -333,6 +355,7 @@ impl TryFrom<OutputItem> for Message {
                     call_id,
                     output: text,
                     summary: None,
+                    images: Vec::new(),
                 })
             }
             OutputItem::Reasoning(reasoning) => {
