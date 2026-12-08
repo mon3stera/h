@@ -196,6 +196,7 @@ mod tests {
                 message: "exit 1".to_owned(),
             },
             blocks: vec![DisplayBlock::Summary("done".to_owned())],
+            detail_blocks: Vec::new(),
         };
 
         assert_eq!(

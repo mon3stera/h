@@ -425,7 +425,7 @@ impl Presenter for EditPresenter {
         let source = Self::argument(call, "source");
         let target = Self::argument(call, "target");
 
-        let (status, blocks) = match &result.outcome {
+        let (status, blocks, detail_blocks) = match &result.outcome {
             ToolCallOutcome::Success(output) => {
                 let applied = output
                     .get("applied")
@@ -462,13 +462,11 @@ impl Presenter for EditPresenter {
 
                     (
                         ToolCallStatus::Succeeded,
-                        vec![
-                            DisplayBlock::Summary(format!(
-                                "-{} +{} lines",
-                                diff.removed, diff.added
-                            )),
-                            DisplayBlock::Diff { lines: diff.lines },
-                        ],
+                        vec![DisplayBlock::Summary(format!(
+                            "-{} +{} lines",
+                            diff.removed, diff.added
+                        ))],
+                        vec![DisplayBlock::Diff { lines: diff.lines }],
                     )
                 } else {
                     // The call itself succeeded while the edit did not land;
@@ -482,6 +480,7 @@ impl Presenter for EditPresenter {
                             message: message.clone(),
                         },
                         vec![DisplayBlock::Summary(message)],
+                        Vec::new(),
                     )
                 }
             }
@@ -490,6 +489,7 @@ impl Presenter for EditPresenter {
                     message: message.clone(),
                 },
                 vec![DisplayBlock::Summary("Failed to edit file".to_owned())],
+                Vec::new(),
             ),
         };
 
@@ -500,6 +500,7 @@ impl Presenter for EditPresenter {
             target: Some(Self::argument(call, "path")),
             status,
             blocks,
+            detail_blocks,
         }
     }
 
@@ -511,6 +512,7 @@ impl Presenter for EditPresenter {
             target: Some(Self::argument(call, "path")),
             status: ToolCallStatus::Running,
             blocks: Vec::new(),
+            detail_blocks: Vec::new(),
         }
     }
 }

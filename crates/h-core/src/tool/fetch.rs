@@ -146,16 +146,36 @@ impl Presenter for FetchPresenter {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        let (status, summary) = match &result.outcome {
-            ToolCallOutcome::Success(_) => (
-                ToolCallStatus::Succeeded,
-                DisplayBlock::Summary("200 OK".to_owned()),
-            ),
+        let (status, summary, detail_blocks) = match &result.outcome {
+            ToolCallOutcome::Success(output) => {
+                let detail_blocks = output
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|body| !body.is_empty())
+                    .map(|body| {
+                        let (content, truncated_lines) =
+                            super::presentation::truncate_preview(body);
+                        DisplayBlock::TextOutput {
+                            content,
+                            truncated_lines,
+                        }
+                    })
+                    .into_iter()
+                    .collect();
+
+                (
+                    ToolCallStatus::Succeeded,
+                    DisplayBlock::Summary("200 OK".to_owned()),
+                    detail_blocks,
+                )
+            }
             ToolCallOutcome::Failure { message } => (
                 ToolCallStatus::Failed {
                     message: message.clone(),
                 },
                 DisplayBlock::Summary(message.clone()),
+                Vec::new(),
             ),
         };
 
@@ -166,6 +186,7 @@ impl Presenter for FetchPresenter {
             target: url,
             status,
             blocks: vec![summary],
+            detail_blocks,
         }
     }
 
@@ -183,6 +204,7 @@ impl Presenter for FetchPresenter {
             target: url,
             status: ToolCallStatus::Running,
             blocks: Vec::new(),
+            detail_blocks: Vec::new(),
         }
     }
 }

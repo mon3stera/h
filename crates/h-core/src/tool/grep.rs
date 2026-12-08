@@ -219,17 +219,38 @@ impl Presenter for GrepPresenter {
             target: Self::target(call),
             status: ToolCallStatus::Running,
             blocks: Vec::new(),
+            detail_blocks: Vec::new(),
         }
     }
 
     fn completed(&self, call: &ToolCall, result: &ToolCallResult) -> Presentation {
-        let (status, blocks) = match &result.outcome {
-            ToolCallOutcome::Success(_) => (ToolCallStatus::Succeeded, Vec::new()),
+        let (status, blocks, detail_blocks) = match &result.outcome {
+            ToolCallOutcome::Success(output) => {
+                let mut detail_blocks = Vec::new();
+                if let Some(pattern) = call.arguments.get("pattern").and_then(Value::as_str) {
+                    detail_blocks.push(DisplayBlock::Summary(format!("Pattern: {pattern}")));
+                }
+                if let Some(results) = output.get("results").and_then(Value::as_str) {
+                    let trimmed = results.trim();
+                    if trimmed.is_empty() {
+                        detail_blocks.push(DisplayBlock::Summary("No matches".to_owned()));
+                    } else {
+                        let (content, truncated_lines) =
+                            super::presentation::truncate_preview(trimmed);
+                        detail_blocks.push(DisplayBlock::TextOutput {
+                            content,
+                            truncated_lines,
+                        });
+                    }
+                }
+                (ToolCallStatus::Succeeded, Vec::new(), detail_blocks)
+            }
             ToolCallOutcome::Failure { message } => (
                 ToolCallStatus::Failed {
                     message: message.clone(),
                 },
                 vec![DisplayBlock::Summary("Grep failed".to_owned())],
+                Vec::new(),
             ),
         };
 
@@ -240,6 +261,7 @@ impl Presenter for GrepPresenter {
             target: Self::target(call),
             status,
             blocks,
+            detail_blocks,
         }
     }
 }

@@ -44,6 +44,7 @@ impl BashPresenter {
         call: &ToolCall,
         status: ToolCallStatus,
         blocks: Vec<DisplayBlock>,
+        detail_blocks: Vec<DisplayBlock>,
     ) -> Presentation {
         Presentation {
             call_id: call.id.clone(),
@@ -52,23 +53,49 @@ impl BashPresenter {
             target: Self::target(call),
             status,
             blocks,
+            detail_blocks,
         }
     }
 
-    fn running_blocks(call: &ToolCall) -> Vec<DisplayBlock> {
+    fn running_blocks(call: &ToolCall) -> (Vec<DisplayBlock>, Vec<DisplayBlock>) {
         let summary = match Self::action(call) {
-            Some("run_blocking" | "run_background") => return Vec::new(),
+            Some("run_blocking" | "run_background") => return (Vec::new(), Vec::new()),
             Some("log_file_path") => "Reading session log path",
             Some("send") => "Sending input",
             Some("view") => "Reading session output",
             Some("wait") => "Waiting for session",
             Some("terminate") => "Terminating session",
             _ => {
-                return vec![value_to_display_block(&call.arguments, "No Bash arguments")];
+                return (
+                    Vec::new(),
+                    vec![value_to_display_block(&call.arguments, "No Bash arguments")],
+                );
             }
         };
 
-        vec![DisplayBlock::Summary(summary.to_owned())]
+        (vec![DisplayBlock::Summary(summary.to_owned())], Vec::new())
+    }
+
+    fn streaming_block(content: &str, omitted_lines: usize) -> Option<DisplayBlock> {
+        let content = content.trim_end_matches('\n');
+        if content.is_empty() {
+            return None;
+        }
+
+        let body = if omitted_lines > 0 {
+            format!("... +{omitted_lines} lines\n{content}")
+        } else {
+            content.to_owned()
+        };
+        let visible_lines = body.lines().count().max(1);
+
+        Some(DisplayBlock::CodeBlock {
+            language: Some("console".to_owned()),
+            content: body,
+            truncated_lines: visible_lines,
+            show_line_numbers: false,
+            start_line_number: 1,
+        })
     }
 
     fn terminal_block(output: &str) -> Option<DisplayBlock> {
@@ -83,12 +110,12 @@ impl BashPresenter {
         }
 
         let lines = output.lines().collect::<Vec<_>>();
-        let content = if lines.len() <= PREVIEW_EDGE_LINES * 2 {
+        let content = if lines.len() <= VERBOSE_PREVIEW_EDGE_LINES * 2 {
             lines.join("\n")
         } else {
-            let omitted = lines.len() - PREVIEW_EDGE_LINES * 2;
-            let (head, tail) = lines.split_at(PREVIEW_EDGE_LINES);
-            let tail = &tail[tail.len() - PREVIEW_EDGE_LINES..];
+            let omitted = lines.len() - VERBOSE_PREVIEW_EDGE_LINES * 2;
+            let (head, tail) = lines.split_at(VERBOSE_PREVIEW_EDGE_LINES);
+            let tail = &tail[tail.len() - VERBOSE_PREVIEW_EDGE_LINES..];
 
             format!(
                 "{}\n... +{omitted} lines\n{}",
@@ -107,14 +134,18 @@ impl BashPresenter {
         })
     }
 
-    fn command_blocks(output: &str, signal: Option<i32>) -> Vec<DisplayBlock> {
+    fn command_blocks(
+        output: &str,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> (Vec<DisplayBlock>, Vec<DisplayBlock>) {
         let output = Self::terminal_block(output);
-        let summary = if output.is_none() {
-            "Command completed with no output"
-        } else {
-            "Command completed"
+        let summary = match exit_code {
+            Some(code) if code != 0 => format!("Command exited with code {code}"),
+            _ if output.is_none() => "Command completed with no output".to_owned(),
+            _ => "Command completed".to_owned(),
         };
-        let mut blocks = vec![DisplayBlock::Summary(summary.to_owned())];
+        let mut blocks = vec![DisplayBlock::Summary(summary)];
         let mut status = Vec::new();
 
         if let Some(signal) = signal {
@@ -127,14 +158,15 @@ impl BashPresenter {
             blocks.push(DisplayBlock::KeyValue { entries: status });
         }
 
-        if let Some(output) = output {
-            blocks.push(output);
-        }
+        let detail_blocks = output.into_iter().collect();
 
-        blocks
+        (blocks, detail_blocks)
     }
 
-    fn session_output_blocks(call: &ToolCall, output: &str) -> Vec<DisplayBlock> {
+    fn session_output_blocks(
+        call: &ToolCall,
+        output: &str,
+    ) -> (Vec<DisplayBlock>, Vec<DisplayBlock>) {
         let (summary, empty_summary) = match Self::action(call) {
             Some("wait") => ("Session finished", "Session finished with no output"),
             Some("view") => ("Read session output", "No new session output"),
@@ -142,10 +174,13 @@ impl BashPresenter {
         };
 
         let Some(output) = Self::terminal_block(output) else {
-            return vec![DisplayBlock::Summary(empty_summary.to_owned())];
+            return (
+                vec![DisplayBlock::Summary(empty_summary.to_owned())],
+                Vec::new(),
+            );
         };
 
-        vec![DisplayBlock::Summary(summary.to_owned()), output]
+        (vec![DisplayBlock::Summary(summary.to_owned())], vec![output])
     }
 
     fn failed(call: &ToolCall, message: &str) -> Presentation {
@@ -157,6 +192,7 @@ impl BashPresenter {
                 message: message.clone(),
             },
             vec![DisplayBlock::Summary(message)],
+            Vec::new(),
         )
     }
 
@@ -165,6 +201,7 @@ impl BashPresenter {
             return Self::presentation(
                 call,
                 ToolCallStatus::Succeeded,
+                vec![DisplayBlock::Summary("Completed".to_owned())],
                 vec![value_to_display_block(output, "Completed")],
             );
         };
@@ -173,62 +210,61 @@ impl BashPresenter {
             BashToolOutput::FilePath { path } => Self::presentation(
                 call,
                 ToolCallStatus::Succeeded,
-                vec![
-                    DisplayBlock::Summary("Session log path".to_owned()),
-                    DisplayBlock::KeyValue {
-                        entries: vec![KeyValueEntry {
-                            key: "path".to_owned(),
-                            value: path,
-                        }],
-                    },
-                ],
+                vec![DisplayBlock::Summary("Session log path".to_owned())],
+                vec![DisplayBlock::KeyValue {
+                    entries: vec![KeyValueEntry {
+                        key: "path".to_owned(),
+                        value: path,
+                    }],
+                }],
             ),
             BashToolOutput::Sent => Self::presentation(
                 call,
                 ToolCallStatus::Succeeded,
                 vec![DisplayBlock::Summary("Input sent".to_owned())],
+                Vec::new(),
             ),
             BashToolOutput::Succeeded {
                 summary,
                 output_path,
                 ..
             } => {
-                let mut blocks = vec![DisplayBlock::Summary(summary)];
-
-                if let Some(path) = output_path {
-                    blocks.push(DisplayBlock::KeyValue {
+                let blocks = vec![DisplayBlock::Summary(summary)];
+                let detail_blocks = output_path
+                    .map(|path| DisplayBlock::KeyValue {
                         entries: vec![KeyValueEntry {
                             key: "output_path".to_owned(),
                             value: path,
                         }],
-                    });
-                }
+                    })
+                    .into_iter()
+                    .collect();
 
-                Self::presentation(call, ToolCallStatus::Succeeded, blocks)
+                Self::presentation(call, ToolCallStatus::Succeeded, blocks, detail_blocks)
             }
-            BashToolOutput::RanBlocking { output, signal, .. } => Self::presentation(
-                call,
-                ToolCallStatus::Succeeded,
-                Self::command_blocks(&output, signal),
-            ),
+            BashToolOutput::RanBlocking {
+                output,
+                exit_code,
+                signal,
+            } => {
+                let (blocks, detail_blocks) = Self::command_blocks(&output, exit_code, signal);
+                Self::presentation(call, ToolCallStatus::Succeeded, blocks, detail_blocks)
+            }
             BashToolOutput::Spawned { session_id } => Self::presentation(
                 call,
                 ToolCallStatus::Succeeded,
-                vec![
-                    DisplayBlock::Summary("Started background session".to_owned()),
-                    DisplayBlock::KeyValue {
-                        entries: vec![KeyValueEntry {
-                            key: "session_id".to_owned(),
-                            value: session_id,
-                        }],
-                    },
-                ],
+                vec![DisplayBlock::Summary("Started background session".to_owned())],
+                vec![DisplayBlock::KeyValue {
+                    entries: vec![KeyValueEntry {
+                        key: "session_id".to_owned(),
+                        value: session_id,
+                    }],
+                }],
             ),
-            BashToolOutput::Output { output, .. } => Self::presentation(
-                call,
-                ToolCallStatus::Succeeded,
-                Self::session_output_blocks(call, &output),
-            ),
+            BashToolOutput::Output { output, .. } => {
+                let (blocks, detail_blocks) = Self::session_output_blocks(call, &output);
+                Self::presentation(call, ToolCallStatus::Succeeded, blocks, detail_blocks)
+            }
             BashToolOutput::NoBusyCommand => {
                 Self::failed(call, "No command is running in this session")
             }
@@ -236,6 +272,7 @@ impl BashPresenter {
                 call,
                 ToolCallStatus::Succeeded,
                 vec![DisplayBlock::Summary("Session terminated".to_owned())],
+                Vec::new(),
             ),
             BashToolOutput::SessionBusy => Self::failed(call, "Session is busy"),
             BashToolOutput::SessionNotExist => Self::failed(call, "Session does not exist"),

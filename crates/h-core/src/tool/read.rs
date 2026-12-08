@@ -52,6 +52,8 @@ pub struct ReadFileToolOutput {
     pub(super) next_offset: Option<usize>,
     pub(super) truncated_lines: usize,
     pub(super) truncated_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) image: Option<ReadImageInfo>,
 }
 
 pub struct ReadFileTool {
@@ -59,9 +61,18 @@ pub struct ReadFileTool {
 }
 
 #[derive(Deserialize)]
+struct ReadImageSummary {
+    media_type: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize)]
 struct ReadSummary {
     path: String,
     lines: usize,
+    #[serde(default)]
+    image: Option<ReadImageSummary>,
 }
 
 impl ReadFileTool {

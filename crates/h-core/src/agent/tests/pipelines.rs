@@ -288,6 +288,7 @@ async fn compact_pipeline_middleware_intercepts_manual_compact() {
             hits.fetch_add(1, Ordering::SeqCst);
             Ok(CompactOutcome::Applied {
                 total_tokens: Some(42),
+                notice: None,
             })
         }
     });
@@ -299,7 +300,8 @@ async fn compact_pipeline_middleware_intercepts_manual_compact() {
     assert_eq!(
         outcome,
         CompactOutcome::Applied {
-            total_tokens: Some(42)
+            total_tokens: Some(42),
+            notice: None,
         }
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);

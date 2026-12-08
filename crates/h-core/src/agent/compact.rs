@@ -66,7 +66,10 @@ where
         // The projection below the measured base was replaced, so the base no
         // longer describes the current context; fall back to local estimates.
         self.clear_authoritative();
-        Ok(CompactOutcome::Applied { total_tokens })
+        Ok(CompactOutcome::Applied {
+            total_tokens,
+            notice: None,
+        })
     }
 
     pub(super) async fn auto_compact(&mut self, metrics: &mut TurnMetrics) -> Option<usize> {
@@ -82,12 +85,18 @@ where
         if self.ctx.is_some() {
             match self.dispatch_compact(CompactTrigger::Auto, before).await {
                 Ok(CompactOutcome::Fallback) => {}
-                Ok(CompactOutcome::Applied { total_tokens }) => {
+                Ok(CompactOutcome::Applied {
+                    total_tokens,
+                    notice,
+                }) => {
                     self.clear_authoritative();
                     metrics.add_tokens(total_tokens);
                     let after = self.count_context_tokens();
                     self.context.set_token_count(after);
-                    self.view_bus.broadcast(AgentViewEvent::ContextCompacted);
+                    self.view_bus.broadcast(match notice {
+                        Some(message) => AgentViewEvent::Notice(message),
+                        None => AgentViewEvent::ContextCompacted,
+                    });
 
                     tracing::info!(
                         event = "context.auto_compact.completed",
@@ -152,7 +161,7 @@ where
         }
 
         match self.compact_context_builtin().await {
-            Ok(CompactOutcome::Applied { total_tokens }) => {
+            Ok(CompactOutcome::Applied { total_tokens, .. }) => {
                 metrics.add_tokens(total_tokens);
                 let after = self.count_context_tokens();
                 self.context.set_token_count(after);

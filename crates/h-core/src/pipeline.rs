@@ -105,8 +105,13 @@ pub struct CompactInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactOutcome {
     /// Compaction mutated the active context window (refresh token count and
-    /// notify the view).
-    Applied { total_tokens: Option<usize> },
+    /// notify the view). When `notice` is `Some`, the agent broadcasts it as an
+    /// [`AgentViewEvent::Notice`](crate::event::AgentViewEvent::Notice) instead
+    /// of the generic `ContextCompacted` notice.
+    Applied {
+        total_tokens: Option<usize>,
+        notice: Option<String>,
+    },
     /// Background compaction was started asynchronously; no context swap yet.
     Scheduled,
     /// Nothing needed to be compacted.

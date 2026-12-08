@@ -27,9 +27,10 @@ fn running_presents_sorted_redacted_arguments() {
     assert_eq!(presentation.name, "Custom Tool");
     assert_eq!(presentation.label, "tool");
     assert!(presentation.target.is_none());
+    assert!(presentation.blocks.is_empty());
 
-    let DisplayBlock::KeyValue { entries } = &presentation.blocks[0] else {
-        panic!("expected key-value arguments");
+    let DisplayBlock::KeyValue { entries } = &presentation.detail_blocks[0] else {
+        panic!("expected key-value arguments in detail_blocks");
     };
     assert_eq!(entries[0].key, "alpha");
     assert_eq!(entries[1].key, "api_key");
@@ -41,8 +42,9 @@ fn running_presents_sorted_redacted_arguments() {
 fn running_presents_non_object_arguments_as_text() {
     for arguments in [json!("hello"), json!([1, 2, 3]), json!(true)] {
         let presentation = DefaultPresenter.running(&call("tool", arguments));
+        assert!(presentation.blocks.is_empty());
         assert!(matches!(
-            presentation.blocks[0],
+            presentation.detail_blocks[0],
             DisplayBlock::TextOutput { .. }
         ));
     }
@@ -87,8 +89,8 @@ fn recursively_redacts_nested_sensitive_fields() {
         }),
     ));
 
-    let DisplayBlock::KeyValue { entries } = &presentation.blocks[0] else {
-        panic!("expected key-value arguments");
+    let DisplayBlock::KeyValue { entries } = &presentation.detail_blocks[0] else {
+        panic!("expected key-value arguments in detail_blocks");
     };
     assert!(entries[0].value.contains(REDACTED));
     assert!(!entries[0].value.contains("Bearer secret"));

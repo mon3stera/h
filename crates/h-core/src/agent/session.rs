@@ -70,9 +70,15 @@ where
         let result = match command {
             Command::Clear => self.start_session().await,
             Command::Compact => match self.compact_context().await? {
-                CompactOutcome::Applied { .. }
-                | CompactOutcome::Empty
-                | CompactOutcome::Scheduled => {
+                CompactOutcome::Applied { notice, .. } => {
+                    self.refresh_token_count(None);
+                    self.view_bus.broadcast(match notice {
+                        Some(message) => AgentViewEvent::Notice(message),
+                        None => AgentViewEvent::ContextCompacted,
+                    });
+                    Ok(())
+                }
+                CompactOutcome::Empty | CompactOutcome::Scheduled => {
                     self.refresh_token_count(None);
                     self.view_bus.broadcast(AgentViewEvent::ContextCompacted);
                     Ok(())

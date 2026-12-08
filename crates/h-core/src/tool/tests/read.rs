@@ -498,6 +498,19 @@ fn read_file_presenter_hides_successful_output() {
     assert_eq!(presentation.label, "built-in");
     assert_eq!(presentation.target.as_deref(), Some("src/main.rs"));
     assert!(presentation.blocks.is_empty());
+    assert!(matches!(
+        &presentation.detail_blocks[..],
+        [
+            DisplayBlock::Summary(summary),
+            DisplayBlock::CodeBlock {
+                content,
+                show_line_numbers: true,
+                start_line_number: 2,
+                ..
+            },
+        ] if summary == "Lines 2-3"
+            && content == "fn two() {}\nfn three() {}"
+    ));
 }
 
 #[test]
