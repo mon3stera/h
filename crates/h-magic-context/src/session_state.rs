@@ -330,15 +330,12 @@ impl SessionRuntime {
             cut_len = keep_from;
         }
 
-        // Never slice immediately after a ToolCall whose ToolCallResult is in
-        // the kept tail.
-        while cut_len > 0 {
-            let (_, _, last_msg) = items[cut_len - 1];
-            if matches!(last_msg, Message::ToolCall { .. }) {
-                cut_len -= 1;
-            } else {
-                break;
-            }
+        // Never cut inside a tool-call batch (including parallel tool calls):
+        // every ToolCall in `items[..cut_len]` must already have its matching
+        // ToolCallResult inside `items[..cut_len]`, and the kept tail must not
+        // begin with an orphaned ToolCallResult.
+        while cut_len > 0 && !is_tool_boundary_safe(&items, cut_len) {
+            cut_len -= 1;
         }
 
         if cut_len == 0 {
@@ -583,17 +580,29 @@ impl ContextProjector for SessionRuntime {
                     call_id,
                     output,
                     summary,
+                    images,
                 } => {
-                    let rendered = if let Some(&call_seq) = call_id_to_seq.get(call_id.as_str()) {
-                        format!("[call §{call_seq}§ / result §{seq}§]\n{output}")
+                    if let Some(&call_seq) = call_id_to_seq.get(call_id.as_str()) {
+                        out.push(Message::ToolCallResult {
+                            call_id: call_id.clone(),
+                            output: format!("[call §{call_seq}§ / result §{seq}§]\n{output}"),
+                            summary: summary.clone(),
+                            images: images.clone(),
+                        });
                     } else {
-                        format!("[§{seq}§]\n{output}")
-                    };
-                    out.push(Message::ToolCallResult {
-                        call_id: call_id.clone(),
-                        output: rendered,
-                        summary: summary.clone(),
-                    });
+                        // Defensive guard: if a previously persisted compartment
+                        // split a parallel tool-call batch, degrade any orphaned
+                        // ToolCallResult into a plain user message so providers
+                        // never reject the request for a missing tool_use/call_id.
+                        tracing::warn!(
+                            event = "magic_context.projector.orphaned_tool_result",
+                            seq,
+                            call_id = call_id.as_str(),
+                        );
+                        out.push(Message::User(
+                            format!("[§{seq}§ tool output (call compacted)]\n{output}").into(),
+                        ));
+                    }
                 }
                 Message::User(input) => {
                     out.push(Message::User(prefix_user_input(input, seq)));
@@ -667,6 +676,31 @@ fn prefix_user_input(input: &UserInput, seq: i64) -> UserInput {
     UserInput::new(parts)
 }
 
+/// Returns true iff cutting `items` at `cut_len` keeps every `ToolCall` paired
+/// with its `ToolCallResult` on the same side of the cut.
+fn is_tool_boundary_safe(items: &[(i64, usize, &Message)], cut_len: usize) -> bool {
+    if items
+        .get(cut_len)
+        .is_some_and(|(_, _, msg)| matches!(msg, Message::ToolCallResult { .. }))
+    {
+        return false;
+    }
+
+    let mut open_calls: HashSet<&str> = HashSet::new();
+    for (_, _, msg) in &items[..cut_len] {
+        match msg {
+            Message::ToolCall { call_id, .. } => {
+                open_calls.insert(call_id.as_str());
+            }
+            Message::ToolCallResult { call_id, .. } => {
+                open_calls.remove(call_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    open_calls.is_empty()
+}
+
 fn estimate_message_tokens(tokenizer: &tiktoken_rs::CoreBPE, msg: &Message) -> usize {
     match msg {
         Message::System(t) | Message::Assistant(t) => tokenizer.count_ordinary(t) + 4,
@@ -678,7 +712,10 @@ fn estimate_message_tokens(tokenizer: &tiktoken_rs::CoreBPE, msg: &Message) -> u
         Message::ToolCall {
             name, arguments, ..
         } => tokenizer.count_ordinary(name) + tokenizer.count_ordinary(arguments) + 8,
-        Message::ToolCallResult { output, .. } => tokenizer.count_ordinary(output) + 8,
+        Message::ToolCallResult { output, images, .. } => {
+            let image_tokens: usize = images.iter().map(|img| img.estimated_tokens()).sum();
+            tokenizer.count_ordinary(output) + image_tokens + 8
+        }
         Message::Search(s) => tokenizer.count_ordinary(&format!("{:?}", s.action())) + 8,
         Message::Reasoning(bytes) => bytes.len() / 4,
         Message::Compaction(c) => c.state().len() / 4,

@@ -582,6 +582,7 @@ async fn paragraph_reduce_expand_tool_pairing_and_resume_continuity() {
             call_id: "c1".to_owned(),
             output: "fn main() {}".to_owned(),
             summary: None,
+            images: Vec::new(),
         }, // §4§
         Message::Assistant("done reading".into()),  // §5§
     ];
@@ -887,6 +888,9 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
     });
 
     let kernel = Kernel::new();
+    let view_events = h_core::loop_plugin::ViewEvents::new();
+    let mut view_rx = view_events.subscribe();
+    kernel.root_ctx().provide(Arc::new(view_events)).await;
     let compactor = AsyncCompactor::new(
         Arc::clone(&runtime),
         LlmService(llm.clone()),
@@ -943,7 +947,27 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
         })
         .await
         .unwrap();
-    assert!(matches!(swapped, CompactOutcome::Applied { .. }));
+    assert!(matches!(
+        swapped,
+        CompactOutcome::Applied {
+            notice: Some(ref message),
+            ..
+        } if message == "Compartment #1 applied (§1-3§): SQLite context refactor"
+    ));
+
+    let mut async_notices = Vec::new();
+    while let Ok(event) = view_rx.try_recv() {
+        if let h_core::event::AgentViewEvent::Notice(message) = event {
+            async_notices.push(message);
+        }
+    }
+    assert_eq!(
+        async_notices,
+        vec![
+            "Generating compartment #1 (§1-3§)...".to_owned(),
+            "Compartment #1 ready (§1-3§): SQLite context refactor".to_owned(),
+        ]
+    );
 
     // Verify organizer NEVER saw reduced §1§, and DID see §2§ + `<project_memory>`.
     {
@@ -994,7 +1018,27 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
         })
         .await
         .unwrap();
-    assert!(matches!(second, CompactOutcome::Applied { .. }));
+    assert!(matches!(
+        second,
+        CompactOutcome::Applied {
+            notice: Some(ref message),
+            ..
+        } if message == "Compartment #2 applied (§4-5§): SQLite context refactor"
+    ));
+
+    let mut sync_notices = Vec::new();
+    while let Ok(event) = view_rx.try_recv() {
+        if let h_core::event::AgentViewEvent::Notice(message) = event {
+            sync_notices.push(message);
+        }
+    }
+    assert_eq!(
+        sync_notices,
+        vec![
+            "Generating compartment #2 (§4-5§)...".to_owned(),
+            "Compartment #2 ready (§4-5§): SQLite context refactor".to_owned(),
+        ]
+    );
 
     let active_comps = db.load_compartments("sess-c", false).unwrap();
     let all_comps = db.load_compartments("sess-c", true).unwrap();
@@ -1040,7 +1084,7 @@ async fn dreamer_verifies_promotes_facts_resolves_stale_and_enforces_readonly_pr
             let mut names = Vec::new();
             for contribution in tools.take() {
                 names.push(contribution.tool.name().to_owned());
-                registry.register_boxed_with_presenter(contribution.tool, contribution.presenter);
+                registry.register_contribution(contribution);
             }
 
             // Dreamer must have read-only project tools + session/memory tools,
@@ -1156,17 +1200,38 @@ async fn dreamer_verifies_promotes_facts_resolves_stale_and_enforces_readonly_pr
     )
     .unwrap();
 
+    let kernel = chorda::Kernel::new();
+    let view_events = h_core::loop_plugin::ViewEvents::new();
+    let mut view_rx = view_events.subscribe();
+    kernel.root_ctx().provide(Arc::new(view_events)).await;
+
     let runner = DreamerRunner::new(
         db.clone(),
         recall.clone(),
         LlmService(Arc::new(DreamerExecutingLlm)),
         DreamerConfig::default(),
-    );
+    )
+    .with_ctx(kernel.root_ctx());
 
     let reports = runner.sweep_idle_sessions(false).await.unwrap();
     assert_eq!(reports.len(), 1);
     assert!(reports[0].skipped_reason.is_none());
     assert!(reports[0].summary.contains("Promoted 1 fact"));
+
+    let mut dream_notices = Vec::new();
+    while let Ok(event) = view_rx.try_recv() {
+        if let h_core::event::AgentViewEvent::Notice(message) = event {
+            dream_notices.push(message);
+        }
+    }
+    assert_eq!(
+        dream_notices,
+        vec![
+            "Dreaming started for session sess-dre (1 facts, 1 stale)...".to_owned(),
+            "Dreaming finished for session sess-dre (1/1 facts, 1/1 stale resolved)".to_owned(),
+        ]
+    );
+    kernel.dispose().await;
 
     // Pending queues are now empty, old memory deleted, new memory live!
     assert!(db.list_pending_facts("sess-dream").unwrap().is_empty());
@@ -1180,4 +1245,101 @@ async fn dreamer_verifies_promotes_facts_resolves_stale_and_enforces_readonly_pr
     let active = db.list_active_for_scope("/repo/a").unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].summary, "Verified WAL database path");
+}
+
+#[test]
+fn snapshot_never_splits_parallel_tool_batch_and_projector_guards_orphaned_results() {
+    use h_core::{context::Message, pipeline::ContextProjector};
+
+    use crate::{config::MagicContextConfig, db::NewCompartment, session_state::SessionRuntime};
+
+    let db = Db::open_in_memory().unwrap();
+    let recall = RecallEngine::new(db.clone(), MemoryConfig::default()).unwrap();
+    let runtime = SessionRuntime::new(
+        db.clone(),
+        recall.clone(),
+        MagicContextConfig::default(),
+        "/repo/a",
+    )
+    .unwrap();
+
+    // §1§ user, §2-4§ parallel ToolCalls, §5-7§ parallel ToolCallResults, §8§ assistant
+    let canonical = vec![
+        Message::System("sys".to_owned()),
+        Message::User("inspect three files".into()), // §1§
+        Message::ToolCall {
+            call_id: "c1".to_owned(),
+            name: "grep".to_owned(),
+            arguments: "{}".to_owned(),
+        }, // §2§
+        Message::ToolCall {
+            call_id: "c2".to_owned(),
+            name: "grep".to_owned(),
+            arguments: "{}".to_owned(),
+        }, // §3§
+        Message::ToolCall {
+            call_id: "c3".to_owned(),
+            name: "grep".to_owned(),
+            arguments: "{}".to_owned(),
+        }, // §4§
+        Message::ToolCallResult {
+            call_id: "c1".to_owned(),
+            output: "first result payload".to_owned(),
+            summary: None,
+            images: Vec::new(),
+        }, // §5§
+        Message::ToolCallResult {
+            call_id: "c2".to_owned(),
+            output: "second result payload".to_owned(),
+            summary: None,
+            images: Vec::new(),
+        }, // §6§
+        Message::ToolCallResult {
+            call_id: "c3".to_owned(),
+            output: "third result payload".to_owned(),
+            summary: None,
+            images: Vec::new(),
+        }, // §7§
+        Message::Assistant("summary of findings".into()), // §8§
+    ];
+
+    // Pick a small tail budget that would naively land right after §5§ (c1's result).
+    let snap = runtime
+        .snapshot_raw_range("sess-batch", &canonical, Some(25))
+        .expect("snapshot");
+    // Must step back before §2§ so §2-7§ stay together in the tail!
+    assert_eq!(snap.start_seq, 1);
+    assert_eq!(snap.end_seq, 1);
+
+    // Defensive guard: even if an older compartment persisted end_paragraph=5
+    // (splitting the batch), project() never emits an orphaned ToolCallResult.
+    runtime
+        .commit_compartment(
+            &NewCompartment {
+                session_id: "sess-batch",
+                scope_path: "/repo/a",
+                seq: 1,
+                title: "Legacy split",
+                episode_type: "feature",
+                xml: "<compartment title=\"Legacy split\" episode_type=\"feature\"/>",
+                start_paragraph: 1,
+                end_paragraph: 5,
+                tokens: 30,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+
+    let projected = runtime.project("sess-batch", &canonical, None);
+    assert!(
+        !projected
+            .iter()
+            .any(|m| matches!(m, Message::ToolCallResult { .. })),
+        "orphaned tool results must not be emitted as ToolCallResult"
+    );
+    assert!(projected.iter().any(|m| matches!(
+        m,
+        Message::User(u) if u.text().contains("[§6§ tool output (call compacted)]")
+    )));
 }

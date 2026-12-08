@@ -123,7 +123,11 @@ impl Plugin for MagicContextPlugin {
             CtxSearchTool::new(recall.clone(), scope_path.clone()),
             CtxSearchPresenter,
         );
-        tools.push_with_presenter(CtxDeleteTool::new(recall.clone()), CtxDeletePresenter);
+        tools.push_deferred_with_presenter(
+            CtxDeleteTool::new(recall.clone()),
+            CtxDeletePresenter,
+            "Permanently delete an obsolete or incorrect memory entry by id.",
+        );
         tools.push_with_presenter(CtxReduceTool::new(Arc::clone(&runtime)), CtxReducePresenter);
         tools.push_with_presenter(CtxExpandTool::new(Arc::clone(&runtime)), CtxExpandPresenter);
 
@@ -143,21 +147,35 @@ impl Plugin for MagicContextPlugin {
 
             // Dreamer: manual `/dream`, startup sweep of leftover idle
             // sessions, and periodic in-process idle check.
-            let dreamer = Arc::new(DreamerRunner::new(
-                db.clone(),
-                recall.clone(),
-                (*llm).clone(),
-                self.config.memory.dreamer.clone(),
-            ));
+            let dreamer = Arc::new(
+                DreamerRunner::new(
+                    db.clone(),
+                    recall.clone(),
+                    (*llm).clone(),
+                    self.config.memory.dreamer.clone(),
+                )
+                .with_ctx(ctx.clone()),
+            );
 
             let cmd_dreamer = Arc::clone(&dreamer);
             let cmd_scope = scope_path.clone();
+            let cmd_ctx = ctx.clone();
             ctx.middleware::<AgentPluginCommand, _, _>(move |input, next| {
                 let dreamer = Arc::clone(&cmd_dreamer);
                 let scope = cmd_scope.clone();
+                let cmd_ctx = cmd_ctx.clone();
                 async move {
                     if input.command == Command::Dream {
-                        dreamer.dream_session(&input.session_id, &scope).await?;
+                        let report = dreamer.dream_session(&input.session_id, &scope).await?;
+                        if report.skipped_reason.is_some()
+                            && let Some(view_events) =
+                                cmd_ctx.get::<h_core::loop_plugin::ViewEvents>()
+                        {
+                            view_events.broadcast(h_core::event::AgentViewEvent::Notice(format!(
+                                "Dreaming skipped: {}",
+                                report.summary
+                            )));
+                        }
                         Ok(true)
                     } else {
                         next.run(input).await

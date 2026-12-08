@@ -6,7 +6,10 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
+use chorda::Ctx;
 use h_core::{
+    event::AgentViewEvent,
+    loop_plugin::ViewEvents,
     model::LlmService,
     tool::{
         DefaultPresenter, FileBufferStore, GrepPresenter, GrepTool, ReadFilePresenter,
@@ -65,6 +68,7 @@ pub struct DreamerRunner {
     llm: LlmService,
     config: DreamerConfig,
     worker_id: String,
+    ctx: Option<Ctx>,
 }
 
 impl DreamerRunner {
@@ -75,8 +79,31 @@ impl DreamerRunner {
             llm,
             config,
             worker_id: format!("dreamer-{}", Uuid::new_v4()),
+            ctx: None,
         }
     }
+
+    /// Attaches the chorda kernel context so Dreamer broadcasts start/finish
+    /// status notices onto [`ViewEvents`] when running inside an agent host.
+    pub fn with_ctx(mut self, ctx: Ctx) -> Self {
+        self.ctx = Some(ctx);
+        self
+    }
+
+    fn emit_notice(&self, message: String) {
+        if let Some(ctx) = &self.ctx
+            && let Some(view_events) = ctx.get::<ViewEvents>()
+        {
+            view_events.broadcast(AgentViewEvent::Notice(message));
+        }
+    }
+}
+
+fn short_session_id(session_id: &str) -> String {
+    session_id.chars().take(8).collect()
+}
+
+impl DreamerRunner {
 
     pub fn config(&self) -> &DreamerConfig {
         &self.config
@@ -110,19 +137,24 @@ impl DreamerRunner {
             });
         }
 
+        let total_facts = pending_facts.len();
+        let total_stale = pending_stale.len();
+        let short_id = short_session_id(session_id);
+
         tracing::info!(
             event = "magic_context.dreamer.started",
             session_id,
-            pending_facts = pending_facts.len(),
-            pending_stale = pending_stale.len(),
+            pending_facts = total_facts,
+            pending_stale = total_stale,
         );
+        self.emit_notice(format!(
+            "Dreaming started for session {short_id} ({total_facts} facts, {total_stale} stale)..."
+        ));
 
         let tools = self.build_dreamer_tools(session_id, scope_path);
         let prompt = format!(
-            "Verify and process all pending session_facts ({}) and memory_stale_signals ({}) \
-             for session `{session_id}` (project scope `{scope_path}`).",
-            pending_facts.len(),
-            pending_stale.len(),
+            "Verify and process all pending session_facts ({total_facts}) and memory_stale_signals ({total_stale}) \
+             for session `{session_id}` (project scope `{scope_path}`)."
         );
 
         let result = self
@@ -144,7 +176,28 @@ impl DreamerRunner {
 
         match result {
             Ok(summary) => {
-                tracing::info!(event = "magic_context.dreamer.completed", session_id);
+                let remaining_facts = self
+                    .db
+                    .list_pending_facts(session_id)
+                    .map(|rows| rows.len())
+                    .unwrap_or(0);
+                let remaining_stale = self
+                    .db
+                    .list_pending_stale_signals(session_id)
+                    .map(|rows| rows.len())
+                    .unwrap_or(0);
+                let resolved_facts = total_facts.saturating_sub(remaining_facts);
+                let resolved_stale = total_stale.saturating_sub(remaining_stale);
+
+                tracing::info!(
+                    event = "magic_context.dreamer.completed",
+                    session_id,
+                    resolved_facts,
+                    resolved_stale,
+                );
+                self.emit_notice(format!(
+                    "Dreaming finished for session {short_id} ({resolved_facts}/{total_facts} facts, {resolved_stale}/{total_stale} stale resolved)"
+                ));
                 Ok(DreamReport {
                     session_id: session_id.to_owned(),
                     skipped_reason: None,

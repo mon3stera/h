@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use chorda::Ctx;
 use h_core::{
+    event::AgentViewEvent,
+    loop_plugin::ViewEvents,
     model::LlmService,
     pipeline::{CompactInput, CompactOutcome, CompactTrigger},
 };
@@ -113,19 +115,38 @@ impl AsyncCompactor {
 
         let runtime = Arc::clone(&self.runtime);
         let llm = self.llm.clone();
+        let ctx = self.ctx.clone();
         let session_id = input.session_id.clone();
+        let seq = self.runtime.next_compartment_seq();
         let start_seq = snapshot.start_seq;
         let end_seq = snapshot.end_seq;
 
         let Some(handle) = self.ctx.spawn(async move {
+            emit_notice(
+                &ctx,
+                format!("Generating compartment #{seq} (§{start_seq}-{end_seq}§)..."),
+            );
             tracing::info!(
                 event = "magic_context.organizer.started",
                 mode = "async",
                 session_id,
+                compartment_seq = seq,
                 start_seq,
                 end_seq,
             );
-            run_organizer(&*llm.0, &runtime, &session_id, snapshot).await
+            let result = run_organizer(&*llm.0, &runtime, &session_id, snapshot).await;
+            if let Ok(ref organizer_result) = result {
+                emit_notice(
+                    &ctx,
+                    format!(
+                        "Compartment #{seq} ready (§{}-{}§): {}",
+                        organizer_result.start_seq,
+                        organizer_result.end_seq,
+                        organizer_result.parsed.title,
+                    ),
+                );
+            }
+            result
         }) else {
             return Ok(CompactOutcome::Empty);
         };
@@ -199,8 +220,24 @@ impl AsyncCompactor {
             return Ok(CompactOutcome::Empty);
         };
 
+        let seq = self.runtime.next_compartment_seq();
+        emit_notice(
+            &self.ctx,
+            format!(
+                "Generating compartment #{seq} (§{}-{}§)...",
+                snapshot.start_seq, snapshot.end_seq,
+            ),
+        );
+
         let result =
             run_organizer(&*self.llm.0, &self.runtime, &input.session_id, snapshot).await?;
+        emit_notice(
+            &self.ctx,
+            format!(
+                "Compartment #{seq} ready (§{}-{}§): {}",
+                result.start_seq, result.end_seq, result.parsed.title,
+            ),
+        );
         self.commit_result(&input.session_id, result)
     }
 
@@ -242,6 +279,16 @@ impl AsyncCompactor {
 
         Ok(CompactOutcome::Applied {
             total_tokens: result.llm_total_tokens,
+            notice: Some(format!(
+                "Compartment #{} applied (§{}-{}§): {}",
+                saved.seq, saved.start_paragraph, saved.end_paragraph, saved.title,
+            )),
         })
+    }
+}
+
+fn emit_notice(ctx: &Ctx, message: String) {
+    if let Some(view_events) = ctx.get::<ViewEvents>() {
+        view_events.broadcast(AgentViewEvent::Notice(message));
     }
 }

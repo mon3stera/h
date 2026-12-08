@@ -392,11 +392,23 @@ async fn build_organizer_messages(
             } => {
                 transcript.push_str(&format!("[§{seq}§ TOOL_CALL {name}]\n{arguments}\n\n"));
             }
-            Message::ToolCallResult { output, .. } => {
+            Message::ToolCallResult { output, images, .. } => {
                 // Cap individual huge raw tool dumps inside organizer input so
                 // the organizer itself never exceeds its own model window.
                 let body = truncate_chars(output, 16_000);
-                transcript.push_str(&format!("[§{seq}§ TOOL_RESULT]\n{body}\n\n"));
+                if images.is_empty() {
+                    transcript.push_str(&format!("[§{seq}§ TOOL_RESULT]\n{body}\n\n"));
+                } else {
+                    let desc = images
+                        .iter()
+                        .map(|img| format!("{} {}x{}", img.media_type(), img.width(), img.height()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    transcript.push_str(&format!(
+                        "[§{seq}§ TOOL_RESULT ({} image(s): {desc})]\n{body}\n\n",
+                        images.len()
+                    ));
+                }
             }
             Message::Search(s) => {
                 transcript.push_str(&format!("[§{seq}§ SEARCH]\n{:?}\n\n", s.action()));

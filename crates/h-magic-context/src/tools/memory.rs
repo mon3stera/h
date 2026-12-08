@@ -455,6 +455,7 @@ fn presentation(
         target,
         status,
         blocks,
+        detail_blocks: Vec::new(),
     }
 }
 
