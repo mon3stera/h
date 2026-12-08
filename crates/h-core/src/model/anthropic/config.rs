@@ -5,15 +5,7 @@ use serde_json::{Value, json};
 use crate::config::ReasoningEffort;
 
 pub(super) fn effort_name(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::None => "none",
-        ReasoningEffort::Minimal => "minimal",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Xhigh => "xhigh",
-        ReasoningEffort::Max => "max",
-    }
+    effort.as_str()
 }
 
 pub(super) fn thinking(effort: ReasoningEffort) -> Value {

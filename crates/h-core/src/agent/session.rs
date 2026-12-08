@@ -88,6 +88,14 @@ where
                 }
             },
             Command::Dream => self.dispatch_plugin_command(command).await,
+            Command::Effort(effort) => {
+                self.provider.set_thinking_effort(effort)?;
+                self.view_bus.broadcast(AgentViewEvent::Startup {
+                    model: self.provider.name().to_owned(),
+                    thinking_effort: self.provider.thinking_effort().map(str::to_owned),
+                });
+                Ok(())
+            }
         };
 
         match &result {

@@ -1,4 +1,5 @@
 use h_core::{
+    config::ReasoningEffort,
     context::Message,
     model::{
         Compaction, Completion, Identity, Model, ModelEventStream, anthropic::AnthropicModel,
@@ -32,6 +33,13 @@ impl Model for Client {
         match self {
             Self::OpenAI(model) => model.thinking_effort(),
             Self::Anthropic(model) => model.thinking_effort(),
+        }
+    }
+
+    fn set_thinking_effort(&self, effort: ReasoningEffort) -> anyhow::Result<()> {
+        match self {
+            Self::OpenAI(model) => model.set_thinking_effort(effort),
+            Self::Anthropic(model) => model.set_thinking_effort(effort),
         }
     }
 

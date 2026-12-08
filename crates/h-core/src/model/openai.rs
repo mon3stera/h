@@ -2,7 +2,10 @@ use async_openai::{
     Client,
     config::OpenAIConfig,
     error::OpenAIError,
-    types::responses::{Reasoning, ResponseStreamEvent, Tool as OpenAITool, WebSearchTool},
+    types::responses::{
+        Reasoning, ReasoningEffort as OpenAIReasoningEffort, ResponseStreamEvent,
+        Tool as OpenAITool, WebSearchTool,
+    },
 };
 use futures::StreamExt;
 use parking_lot::Mutex;
@@ -11,6 +14,7 @@ use serde_json::Value;
 use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 
 use crate::{
+    config::ReasoningEffort,
     context::Message,
     event::ModelSignal,
     model::{Compaction, Completion, Identity, Model, ModelEventStream, Protocol},
@@ -42,8 +46,10 @@ fn is_ignorable_stream_event(error: &OpenAIError) -> bool {
 
 pub struct OpenAIModel {
     config: OpenAIModelConfig,
+    reasoning_effort: Mutex<OpenAIReasoningEffort>,
     client: Client<OpenAIConfig>,
     tools: Vec<OpenAITool>,
+    builtin_tool_count: usize,
     compact_mode: Mutex<CompactMode>,
 }
 
@@ -79,11 +85,16 @@ impl OpenAIModel {
             .with_api_key(&config.bearer_token);
 
         let client = Client::with_config(client_config);
+        let reasoning_effort = Mutex::new(config.reasoning_effort.clone());
+
+        let builtin_tool_count = tools.len();
 
         Self {
             config,
+            reasoning_effort,
             client,
             tools,
+            builtin_tool_count,
             compact_mode: Mutex::new(CompactMode::Native),
         }
     }
@@ -94,7 +105,7 @@ impl OpenAIModel {
             input,
             tools: self.tools.clone(),
             stream: true,
-            reasoning: Reasoning::from(self.config.reasoning_effort.clone()),
+            reasoning: Reasoning::from(self.reasoning_effort.lock().clone()),
             include: vec![
                 "reasoning.encrypted_content",
                 "web_search_call.action.sources",
@@ -118,7 +129,12 @@ impl Model for OpenAIModel {
     }
 
     fn thinking_effort(&self) -> Option<&str> {
-        Some(reasoning_effort_name(&self.config.reasoning_effort))
+        Some(reasoning_effort_name(&self.reasoning_effort.lock()))
+    }
+
+    fn set_thinking_effort(&self, effort: ReasoningEffort) -> anyhow::Result<()> {
+        *self.reasoning_effort.lock() = effort.into();
+        Ok(())
     }
 
     fn define_tools(&mut self, specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
@@ -222,6 +238,7 @@ impl Model for OpenAIModel {
 
     fn with_model(&self, model: &str) -> anyhow::Result<Option<Box<dyn Model>>> {
         let mut config = self.config.clone();
+        config.reasoning_effort = self.reasoning_effort.lock().clone();
         if !supports_prompt_cache_key(model) {
             config.prompt_cache_key = None;
         }
@@ -233,8 +250,10 @@ impl Model for OpenAIModel {
     }
 
     fn without_builtin_tools(&self) -> anyhow::Result<Option<Box<dyn Model>>> {
+        let mut config = self.config.clone();
+        config.reasoning_effort = self.reasoning_effort.lock().clone();
         Ok(Some(Box::new(Self::from_config_without_builtin_tools(
-            self.config.clone(),
+            config,
         ))))
     }
 

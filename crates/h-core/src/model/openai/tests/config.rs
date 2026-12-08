@@ -94,3 +94,16 @@ fn max_reasoning_effort_is_sent_as_xhigh() {
 
     assert_eq!(value["reasoning"]["effort"], "xhigh");
 }
+
+#[test]
+fn set_thinking_effort_updates_accessor_and_subsequent_requests() {
+    let provider = provider(ReasoningEffort::Medium);
+    assert_eq!(provider.thinking_effort(), Some("medium"));
+
+    provider.set_thinking_effort(ReasoningEffort::High).unwrap();
+    assert_eq!(provider.thinking_effort(), Some("high"));
+
+    let request = provider.build_request(Vec::new()).unwrap();
+    let value = serde_json::to_value(request).unwrap();
+    assert_eq!(value["reasoning"]["effort"], "high");
+}

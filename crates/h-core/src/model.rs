@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     agent::Agent,
+    config::ReasoningEffort,
     context::Message,
     event::{AgentViewEvent, ModelSignal},
     tool::{ToolDefinition, ToolSink},
@@ -95,6 +96,11 @@ pub trait Model: Send + Sync + 'static {
 
     fn thinking_effort(&self) -> Option<&str>;
 
+    /// Updates the thinking/reasoning effort for subsequent requests.
+    fn set_thinking_effort(&self, _effort: ReasoningEffort) -> anyhow::Result<()> {
+        anyhow::bail!("the current provider does not support changing thinking effort")
+    }
+
     /// The upstream this model addresses, when it can say. `None` is for
     /// models that cannot identify themselves (test doubles); resume only
     /// enforces the constraint when both sides report an identity.
@@ -160,6 +166,10 @@ impl Model for Box<dyn Model> {
 
     fn thinking_effort(&self) -> Option<&str> {
         (**self).thinking_effort()
+    }
+
+    fn set_thinking_effort(&self, effort: ReasoningEffort) -> anyhow::Result<()> {
+        (**self).set_thinking_effort(effort)
     }
 
     fn identity(&self) -> Option<Identity> {

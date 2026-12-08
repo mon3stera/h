@@ -233,3 +233,60 @@ fn initialize_broadcasts_startup_to_existing_view_subscriber() {
         } if model == "test-model" && thinking_effort == "high"
     ));
 }
+
+#[tokio::test]
+async fn effort_command_updates_provider_and_broadcasts_startup() {
+    use parking_lot::Mutex;
+
+    use crate::{command::Command, config::ReasoningEffort};
+
+    struct MutableEffortProvider {
+        effort: Mutex<ReasoningEffort>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for MutableEffortProvider {
+        fn name(&self) -> &str {
+            "test-model"
+        }
+
+        fn thinking_effort(&self) -> Option<&str> {
+            Some(self.effort.lock().as_str())
+        }
+
+        fn set_thinking_effort(&self, effort: ReasoningEffort) -> anyhow::Result<()> {
+            *self.effort.lock() = effort;
+            Ok(())
+        }
+
+        fn define_tools(&mut self, _specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
+            Ok(stream::empty().boxed())
+        }
+    }
+
+    let mut agent = Agent::new(MutableEffortProvider {
+        effort: Mutex::new(ReasoningEffort::Medium),
+    });
+    let mut receiver = agent.subscribe_view();
+
+    agent
+        .run_command(Command::Effort(ReasoningEffort::Xhigh))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        AgentViewEvent::Startup {
+            model,
+            thinking_effort: Some(thinking_effort),
+        } if model == "test-model" && thinking_effort == "xhigh"
+    ));
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        AgentViewEvent::CommandFinished(Command::Effort(ReasoningEffort::Xhigh))
+    ));
+}

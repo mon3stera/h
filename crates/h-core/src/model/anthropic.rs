@@ -3,11 +3,13 @@ use anthropic_rust_sdk::{
     MessageCreateResult, MessageParam, Role,
 };
 use futures::{StreamExt, stream};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 
 use crate::{
+    config::ReasoningEffort,
     context::Message,
     model::{Compaction, Completion, Identity, Model, ModelEventStream, Protocol},
     tool::ToolDefinition,
@@ -39,8 +41,10 @@ const SUMMARY_CONTINUE: &str = "Continue the pending task using the context abov
 
 pub struct AnthropicModel {
     config: AnthropicModelConfig,
+    reasoning_effort: Mutex<ReasoningEffort>,
     client: Anthropic,
     tools: Vec<Value>,
+    builtin_tool_count: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -74,11 +78,16 @@ impl AnthropicModel {
             max_retries: Some(0),
             ..Default::default()
         })?;
+        let reasoning_effort = Mutex::new(config.reasoning_effort);
+
+        let builtin_tool_count = tools.len();
 
         Ok(Self {
             config,
+            reasoning_effort,
             client,
             tools,
+            builtin_tool_count,
         })
     }
 
@@ -91,7 +100,7 @@ impl AnthropicModel {
         request.system = (!system.is_empty()).then_some(MessageContent::Blocks(system));
         request.tools = (!self.tools.is_empty()).then_some(self.tools.clone());
         request.tool_choice = Some(json!({ "type": "auto" }));
-        request.thinking = Some(thinking(self.config.reasoning_effort));
+        request.thinking = Some(thinking(*self.reasoning_effort.lock()));
 
         Ok(request)
     }
@@ -195,7 +204,12 @@ impl Model for AnthropicModel {
     }
 
     fn thinking_effort(&self) -> Option<&str> {
-        Some(effort_name(self.config.reasoning_effort))
+        Some(effort_name(*self.reasoning_effort.lock()))
+    }
+
+    fn set_thinking_effort(&self, effort: ReasoningEffort) -> anyhow::Result<()> {
+        *self.reasoning_effort.lock() = effort;
+        Ok(())
     }
 
     fn define_tools(&mut self, specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
@@ -314,6 +328,7 @@ impl Model for AnthropicModel {
 
     fn with_model(&self, model: &str) -> anyhow::Result<Option<Box<dyn Model>>> {
         let mut config = self.config.clone();
+        config.reasoning_effort = *self.reasoning_effort.lock();
         config.model = model.to_owned();
         Ok(Some(Box::new(Self::from_config_without_builtin_tools(
             config,
@@ -321,8 +336,10 @@ impl Model for AnthropicModel {
     }
 
     fn without_builtin_tools(&self) -> anyhow::Result<Option<Box<dyn Model>>> {
+        let mut config = self.config.clone();
+        config.reasoning_effort = *self.reasoning_effort.lock();
         Ok(Some(Box::new(Self::from_config_without_builtin_tools(
-            self.config.clone(),
+            config,
         )?)))
     }
 

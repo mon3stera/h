@@ -386,6 +386,39 @@ fn thinking_configuration_tracks_reasoning_effort() {
 }
 
 #[test]
+fn set_thinking_effort_updates_accessor_and_subsequent_requests() {
+    let provider = AnthropicModel::from_config(AnthropicModelConfig::new(
+        "https://example.com",
+        Some("key".to_owned()),
+        None,
+        "claude-sonnet",
+        ReasoningEffort::Low,
+    ))
+    .unwrap();
+
+    assert_eq!(provider.thinking_effort(), Some("low"));
+
+    provider.set_thinking_effort(ReasoningEffort::High).unwrap();
+    assert_eq!(provider.thinking_effort(), Some("high"));
+
+    let request = provider
+        .request(&[Message::User("hello".into())])
+        .unwrap();
+    assert_eq!(
+        request.thinking,
+        Some(json!({ "type": "enabled", "budget_tokens": 8_192 }))
+    );
+
+    provider.set_thinking_effort(ReasoningEffort::None).unwrap();
+    assert_eq!(provider.thinking_effort(), Some("none"));
+
+    let request = provider
+        .request(&[Message::User("hello".into())])
+        .unwrap();
+    assert_eq!(request.thinking, Some(json!({ "type": "disabled" })));
+}
+
+#[test]
 fn tool_schemas_are_sanitized_before_registration() {
     let tool = AnthropicModel::compile_tool(ToolDefinition {
         name: "get_outgoing_calls".to_owned(),
