@@ -5,11 +5,11 @@ use crate::{
     context::{Context, DEFAULT_TOOL_SUMMARY_TURN_INTERVAL, archive_dir},
     event::{AgentCommand, AgentViewEvent},
     input::UserInput,
+    model::Model,
     pipeline::{
         AgentPostStep, AgentPreRequest, AgentSessionBound, AgentToolGate, ContextProjectorService,
         SessionBoundEvent,
     },
-    provider::Provider,
     tool::{DynTool, Presenter, ToolRegistry},
 };
 use chorda::Ctx;
@@ -58,7 +58,7 @@ pub struct Agent<P> {
 
 impl<P> Agent<P>
 where
-    P: Provider,
+    P: Model,
 {
     pub fn new(provider: P) -> Self {
         let mut context = Context::new();
@@ -229,7 +229,7 @@ where
             }));
         }
         self.view_bus.broadcast(AgentViewEvent::Startup {
-            model: self.provider.model().to_owned(),
+            model: self.provider.name().to_owned(),
             thinking_effort: self.provider.thinking_effort().map(str::to_owned),
         });
         self.refresh_token_count(None);

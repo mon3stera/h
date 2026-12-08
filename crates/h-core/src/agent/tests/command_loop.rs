@@ -7,7 +7,7 @@ async fn command_loop_executes_a_prompt_to_completion() {
     let archive = TempArchive::new();
     let mut agent = Agent::new(SignalProvider::new(
         [vec![
-            ProviderSignal::TextDelta("hello".to_owned()),
+            ModelSignal::TextDelta("hello".to_owned()),
             completed(CompletedReason::Final),
         ]],
         text_bytes,
@@ -52,11 +52,11 @@ async fn command_loop_preserves_queued_prompt_order() {
     let mut agent = Agent::new(SignalProvider::new(
         [
             vec![
-                ProviderSignal::TextDelta("first answer".to_owned()),
+                ModelSignal::TextDelta("first answer".to_owned()),
                 completed(CompletedReason::Final),
             ],
             vec![
-                ProviderSignal::TextDelta("second answer".to_owned()),
+                ModelSignal::TextDelta("second answer".to_owned()),
                 completed(CompletedReason::Final),
             ],
         ],

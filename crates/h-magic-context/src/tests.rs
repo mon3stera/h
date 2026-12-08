@@ -777,19 +777,19 @@ struct ScriptedLlm {
 }
 
 #[async_trait::async_trait]
-impl h_core::provider::LlmRuntime for ScriptedLlm {
+impl h_core::model::LlmRuntime for ScriptedLlm {
     async fn complete(
         &self,
         _model: Option<&str>,
         input: &[h_core::context::Message],
-    ) -> anyhow::Result<Option<h_core::provider::Completion>> {
+    ) -> anyhow::Result<Option<h_core::model::Completion>> {
         self.seen_inputs.lock().push(input.to_vec());
         let text = self
             .responses
             .lock()
             .pop_front()
             .unwrap_or_else(|| SAMPLE_ORGANIZER_XML.to_owned());
-        Ok(Some(h_core::provider::Completion {
+        Ok(Some(h_core::model::Completion {
             text,
             total_tokens: Some(321),
         }))
@@ -839,8 +839,8 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
     use chorda::Kernel;
     use h_core::{
         context::Message,
+        model::LlmService,
         pipeline::{CompactInput, CompactOutcome, CompactTrigger, ContextProjector},
-        provider::LlmService,
     };
 
     use crate::{
@@ -1009,7 +1009,7 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
 #[tokio::test]
 async fn dreamer_verifies_promotes_facts_resolves_stale_and_enforces_readonly_project_tools() {
     use h_core::{
-        provider::{Completion, LlmRuntime, LlmService},
+        model::{Completion, LlmRuntime, LlmService},
         tool::{ToolRegistry, ToolSink},
     };
     use serde_json::json;

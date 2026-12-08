@@ -6,12 +6,12 @@ use std::{env, sync::Arc};
 use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 use h_core::{
     command::Command,
+    model::LlmService,
     pipeline::{
         AgentCompact, AgentPluginCommand, AgentSessionBound, AgentSessionClosed, AgentTurnFinished,
         AgentTurnStarted, ContextProjectorService,
     },
     plugin::PromptSink,
-    provider::LlmService,
     tool::ToolSink,
 };
 

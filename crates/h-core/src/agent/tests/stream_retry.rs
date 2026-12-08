@@ -9,8 +9,8 @@ struct PartialRetryProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for PartialRetryProvider {
-    fn model(&self) -> &str {
+impl Model for PartialRetryProvider {
+    fn name(&self) -> &str {
         "partial-retry-model"
     }
 
@@ -22,18 +22,18 @@ impl Provider for PartialRetryProvider {
         Ok(())
     }
 
-    async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, input: &[Message]) -> anyhow::Result<ModelEventStream> {
         self.inputs.lock().unwrap().push(input.to_vec());
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         let events = if attempt == 0 {
             let mut events = vec![
-                Ok(ProviderSignal::TextDelta("partial answer".to_owned())),
-                Ok(ProviderSignal::ToolCallStarted(ToolCall::new(
+                Ok(ModelSignal::TextDelta("partial answer".to_owned())),
+                Ok(ModelSignal::ToolCallStarted(ToolCall::new(
                     "call-1",
                     "missing",
                     json!({}),
                 ))),
-                Ok(ProviderSignal::ToolCallStarted(ToolCall::new(
+                Ok(ModelSignal::ToolCallStarted(ToolCall::new(
                     "call-2",
                     "missing",
                     json!({}),

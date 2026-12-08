@@ -41,7 +41,7 @@ fn image_inputs_keep_order_and_stable_labels() {
         InputPart::Image(Image::new("image/jpeg", [4, 5, 6], 64, 32).unwrap()),
     ]);
 
-    let values = OpenAIProvider::input(&[Message::User(input)]).unwrap();
+    let values = OpenAIModel::input(&[Message::User(input)]).unwrap();
     let content = values[0]["content"].as_array().unwrap();
 
     assert_eq!(content.len(), 6);
@@ -125,7 +125,7 @@ fn compacted_windows_are_expanded_without_pruning_items() {
         Message::User("new prompt".into()),
     ];
 
-    let input = OpenAIProvider::input(&messages).unwrap();
+    let input = OpenAIModel::input(&messages).unwrap();
 
     assert_eq!(input.len(), 4);
     assert_eq!(input[1], compacted[0]);
@@ -167,7 +167,7 @@ fn reasoning_items_are_replayed_before_their_tool_calls_and_results() {
         },
     ];
 
-    let input = OpenAIProvider::input(&messages).unwrap();
+    let input = OpenAIModel::input(&messages).unwrap();
 
     assert_eq!(input.len(), 5);
     assert_eq!(input[0], reasoning);
@@ -198,7 +198,7 @@ fn search_items_are_replayed_with_their_provider_state() {
     let output = serde_json::from_value::<OutputItem>(item.clone()).unwrap();
     let message = Message::try_from(output).unwrap();
 
-    let input = OpenAIProvider::input(&[message]).unwrap();
+    let input = OpenAIModel::input(&[message]).unwrap();
 
     assert_eq!(input, [item]);
 }
@@ -219,11 +219,11 @@ fn completed_reasoning_items_emit_an_opaque_reasoning_signal() {
         "item": reasoning.clone()
     }))
     .unwrap();
-    let signal = OpenAIProvider::signal(event).unwrap();
+    let signal = OpenAIModel::signal(event).unwrap();
 
     assert!(matches!(
         signal,
-        ProviderSignal::Reasoning(item)
+        ModelSignal::Reasoning(item)
             if serde_json::from_slice::<Value>(&item).unwrap() == reasoning
     ));
 }
@@ -250,9 +250,9 @@ fn completed_search_items_emit_a_search_signal_with_sources() {
         "item": item.clone()
     }))
     .unwrap();
-    let signal = OpenAIProvider::signal(event).unwrap();
+    let signal = OpenAIModel::signal(event).unwrap();
 
-    let ProviderSignal::Search(search) = signal else {
+    let ModelSignal::Search(search) = signal else {
         panic!("expected a search signal");
     };
     assert_eq!(search.id(), "ws-1");
@@ -292,11 +292,11 @@ fn completed_events_carry_the_reported_usage() {
         }
     }))
     .unwrap();
-    let signal = OpenAIProvider::signal(event).unwrap();
+    let signal = OpenAIModel::signal(event).unwrap();
 
     assert!(matches!(
         signal,
-        ProviderSignal::Completed {
+        ModelSignal::Completed {
             reason: CompletedReason::Final,
             usage: Some(Usage {
                 input_tokens: 1234,
@@ -345,11 +345,11 @@ fn completed_events_without_usage_leave_the_signal_without_one() {
         }
     }))
     .unwrap();
-    let signal = OpenAIProvider::signal(event).unwrap();
+    let signal = OpenAIModel::signal(event).unwrap();
 
     assert!(matches!(
         signal,
-        ProviderSignal::Completed {
+        ModelSignal::Completed {
             reason: CompletedReason::Final,
             usage: None,
         }

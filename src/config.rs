@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use h_core::{
     config::ReasoningEffort,
     context::DEFAULT_TOOL_SUMMARY_TURN_INTERVAL,
-    provider::{Identity, Protocol},
+    model::{Identity, Protocol},
 };
 use serde::Deserialize;
 use tokio::fs;

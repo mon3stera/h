@@ -1,4 +1,4 @@
-//! OpenAI provider configuration and reasoning effort mapping.
+//! OpenAI model configuration and reasoning effort mapping.
 
 use async_openai::types::responses::ReasoningEffort as OpenAIReasoningEffort;
 
@@ -29,7 +29,7 @@ impl From<ReasoningEffort> for OpenAIReasoningEffort {
 }
 
 #[derive(Clone)]
-pub struct OpenAIProviderConfig {
+pub struct OpenAIModelConfig {
     pub(super) base_url: String,
     pub(super) bearer_token: String,
     pub(super) model: String,
@@ -42,7 +42,7 @@ pub struct OpenAIProviderConfig {
     pub(super) prompt_cache_key: Option<String>,
 }
 
-impl OpenAIProviderConfig {
+impl OpenAIModelConfig {
     pub fn new(
         base_url: impl Into<String>,
         bearer_token: impl Into<String>,

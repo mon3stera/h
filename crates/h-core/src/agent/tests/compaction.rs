@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn seed_read_summary<P: Provider>(agent: &mut Agent<P>) {
+fn seed_read_summary<P: Model>(agent: &mut Agent<P>) {
     agent
         .tool_registry_mut()
         .register(ReadFileTool::new(FileBufferStore::default()));
@@ -39,7 +39,7 @@ fn compacted_read_output(lines: usize) -> String {
     )
 }
 
-fn has_compacted_tool_output<P: Provider>(agent: &Agent<P>) -> bool {
+fn has_compacted_tool_output<P: Model>(agent: &Agent<P>) -> bool {
     matches!(
         agent.context.provider_messages().as_slice(),
         [
@@ -208,7 +208,7 @@ async fn tool_results_compact_with_the_active_prompt_before_continuing() {
 
     agent
         .handle_signal(
-            &ProviderSignal::ToolCallStarted(ToolCall::new("call-1", "no_such_tool", json!({}))),
+            &ModelSignal::ToolCallStarted(ToolCall::new("call-1", "no_such_tool", json!({}))),
             &mut batch,
             &mut metrics,
             &cancellation(),

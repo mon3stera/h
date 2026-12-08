@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_openai::types::responses::{FunctionTool, Tool as OpenAITool};
 use serde_json::{Map, Value};
 
-use super::OpenAIProvider;
+use super::OpenAIModel;
 use crate::tool::ToolDefinition;
 
-impl OpenAIProvider {
+impl OpenAIModel {
     pub(super) fn sanitize_schema(schema: &Value) -> anyhow::Result<Value> {
         let mut schema = schema.clone();
         let definitions = schema

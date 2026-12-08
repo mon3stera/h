@@ -19,7 +19,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{Context, Message, SessionTotals, ToolCompaction};
-use crate::provider::Identity;
+use crate::model::Identity;
 
 /// The bulk of an archived session: everything needed to replay it.
 #[derive(Serialize, Deserialize, Clone)]

@@ -36,7 +36,7 @@ fn model_not_found_disables_native_compaction() {
 #[test]
 fn summary_requests_use_a_system_message_without_tools() {
     let provider = provider(ReasoningEffort::High);
-    let input = OpenAIProvider::input(&[Message::User("old prompt".into())]).unwrap();
+    let input = OpenAIModel::input(&[Message::User("old prompt".into())]).unwrap();
     let request = provider.build_summary_request(input).unwrap();
     let value = serde_json::to_value(request).unwrap();
 
@@ -51,8 +51,8 @@ fn summary_requests_use_a_system_message_without_tools() {
 
 #[test]
 fn summary_requests_run_on_the_configured_compact_model() {
-    let provider = OpenAIProvider::from_config(
-        OpenAIProviderConfig::new(
+    let provider = OpenAIModel::from_config(
+        OpenAIModelConfig::new(
             "https://example.com",
             "secret",
             "gpt-5.6-sol",
@@ -60,7 +60,7 @@ fn summary_requests_run_on_the_configured_compact_model() {
         )
         .with_compact_model("gpt-4.1-mini"),
     );
-    let input = OpenAIProvider::input(&[Message::User("old prompt".into())]).unwrap();
+    let input = OpenAIModel::input(&[Message::User("old prompt".into())]).unwrap();
     let request = provider.build_summary_request(input).unwrap();
     let value = serde_json::to_value(request).unwrap();
 
@@ -119,7 +119,7 @@ async fn unsupported_native_compaction_falls_back_to_a_normal_response() {
         requests
     });
 
-    let provider = OpenAIProvider::from_config(OpenAIProviderConfig::new(
+    let provider = OpenAIModel::from_config(OpenAIModelConfig::new(
         format!("http://{address}"),
         "secret",
         "gpt-5.6-sol",
@@ -177,7 +177,7 @@ async fn native_compaction_reports_a_local_token_estimate() {
         request
     });
 
-    let provider = OpenAIProvider::from_config(OpenAIProviderConfig::new(
+    let provider = OpenAIModel::from_config(OpenAIModelConfig::new(
         format!("http://{address}"),
         "secret",
         "gpt-5.6-sol",
@@ -221,8 +221,8 @@ async fn native_compaction_runs_on_the_configured_compact_model() {
         request
     });
 
-    let provider = OpenAIProvider::from_config(
-        OpenAIProviderConfig::new(
+    let provider = OpenAIModel::from_config(
+        OpenAIModelConfig::new(
             format!("http://{address}"),
             "secret",
             "gpt-5.6-sol",

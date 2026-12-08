@@ -1,7 +1,7 @@
 //! Tests for the OpenAI provider, grouped by topic. Shared helpers live here.
 
 use super::*;
-use crate::{config::ReasoningEffort, provider::Provider};
+use crate::{config::ReasoningEffort, model::Model};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -71,8 +71,8 @@ async fn respond(stream: &mut TcpStream, status: &str, body: Value) {
     stream.write_all(response.as_bytes()).await.unwrap();
 }
 
-fn provider(reasoning_effort: ReasoningEffort) -> OpenAIProvider {
-    OpenAIProvider::from_config(OpenAIProviderConfig::new(
+fn provider(reasoning_effort: ReasoningEffort) -> OpenAIModel {
+    OpenAIModel::from_config(OpenAIModelConfig::new(
         "https://example.com",
         "secret",
         "gpt-5.6-sol",

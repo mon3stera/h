@@ -10,11 +10,11 @@ use crate::{
     command::Command,
     context::{Context, Message},
     event::AgentViewEvent,
+    model::Model,
     pipeline::{
         AgentPluginCommand, AgentSessionBound, CompactOutcome, PluginCommandInput,
         SessionBoundEvent,
     },
-    provider::Provider,
     tool::{ToolCall, ToolCallResult},
 };
 
@@ -36,7 +36,7 @@ pub(super) fn replayed_result(call_id: &str, output: &str) -> ToolCallResult {
 
 impl<P> Agent<P>
 where
-    P: Provider,
+    P: Model,
 {
     pub async fn archive(&mut self) -> anyhow::Result<()> {
         // Starting `h` and quitting straight away should not leave a titleless

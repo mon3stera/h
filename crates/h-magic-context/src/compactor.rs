@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use chorda::Ctx;
 use h_core::{
+    model::LlmService,
     pipeline::{CompactInput, CompactOutcome, CompactTrigger},
-    provider::LlmService,
 };
 use tokio::{sync::Mutex, task::JoinHandle};
 

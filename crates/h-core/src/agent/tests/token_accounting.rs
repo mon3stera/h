@@ -107,11 +107,11 @@ async fn request_and_output_estimates_accumulate_across_small_rounds() {
     let mut agent = Agent::new(SignalProvider::new(
         [
             vec![
-                ProviderSignal::TextDelta("one".to_owned()),
+                ModelSignal::TextDelta("one".to_owned()),
                 completed(CompletedReason::NeedCall),
             ],
             vec![
-                ProviderSignal::TextDelta("two".to_owned()),
+                ModelSignal::TextDelta("two".to_owned()),
                 completed(CompletedReason::Final),
             ],
         ],
@@ -140,11 +140,11 @@ async fn provider_reported_usage_anchors_context_and_turn_totals() {
     let mut agent = Agent::new(SignalProvider::new(
         [
             vec![
-                ProviderSignal::TextDelta("one".to_owned()),
+                ModelSignal::TextDelta("one".to_owned()),
                 completed_with_usage(50, 4),
             ],
             vec![
-                ProviderSignal::TextDelta("two".to_owned()),
+                ModelSignal::TextDelta("two".to_owned()),
                 completed_with_usage(60, 5),
             ],
         ],
@@ -245,8 +245,8 @@ async fn session_usage_aggregates_cache_reads_and_writes() {
 async fn chunked_text_is_retokenized_as_one_response() {
     let mut agent = Agent::new(SignalProvider::new(
         [vec![
-            ProviderSignal::TextDelta("hel".to_owned()),
-            ProviderSignal::TextDelta("lo".to_owned()),
+            ModelSignal::TextDelta("hel".to_owned()),
+            ModelSignal::TextDelta("lo".to_owned()),
             completed(CompletedReason::Final),
         ]],
         boundary_tokens,

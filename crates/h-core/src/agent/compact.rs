@@ -7,13 +7,13 @@ use tokio_util::sync::CancellationToken;
 use super::{Agent, metrics::TurnMetrics};
 use crate::{
     event::AgentViewEvent,
+    model::Model,
     pipeline::{AgentCompact, CompactInput, CompactOutcome, CompactTrigger},
-    provider::Provider,
 };
 
 impl<P> Agent<P>
 where
-    P: Provider,
+    P: Model,
 {
     async fn dispatch_compact(
         &self,

@@ -1,7 +1,7 @@
 //! Context Organizer: prompt assembly, strict XML validation against
 //! `ORGANIZER_CONTRACT`, and compartment + candidate fact extraction.
 
-use h_core::{context::Message, provider::LlmRuntime};
+use h_core::{context::Message, model::LlmRuntime};
 use roxmltree::Document;
 use tiktoken_rs::o200k_base_singleton;
 

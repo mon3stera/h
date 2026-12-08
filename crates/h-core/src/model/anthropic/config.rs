@@ -1,4 +1,4 @@
-//! Anthropic provider configuration and reasoning effort mapping.
+//! Anthropic model configuration and reasoning effort mapping.
 
 use serde_json::{Value, json};
 
@@ -33,7 +33,7 @@ pub(super) fn thinking(effort: ReasoningEffort) -> Value {
 }
 
 #[derive(Clone)]
-pub struct AnthropicProviderConfig {
+pub struct AnthropicModelConfig {
     pub(super) base_url: String,
     pub(super) api_key: Option<String>,
     pub(super) auth_token: Option<String>,
@@ -43,7 +43,7 @@ pub struct AnthropicProviderConfig {
     pub(super) reasoning_effort: ReasoningEffort,
 }
 
-impl AnthropicProviderConfig {
+impl AnthropicModelConfig {
     pub fn new(
         base_url: impl Into<String>,
         api_key: Option<String>,

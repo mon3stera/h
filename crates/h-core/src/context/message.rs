@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{input::UserInput, provider::Compaction, tool::Summary};
+use crate::{input::UserInput, model::Compaction, tool::Summary};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SearchStatus {

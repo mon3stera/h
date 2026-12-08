@@ -13,9 +13,9 @@ use super::{
 };
 use crate::{
     context::Message,
-    event::ProviderSignal,
+    event::ModelSignal,
+    model::{Model, ModelEventStream},
     pipeline::StepReport,
-    provider::{Provider, ProviderEventStream},
 };
 
 /// How many times a provider request is attempted before giving up.
@@ -40,7 +40,7 @@ pub(super) enum RequestAttempt {
 
 impl<P> Agent<P>
 where
-    P: Provider,
+    P: Model,
 {
     /// Opens the provider stream through the [`AgentPreRequest`] waterfall:
     /// registered middlewares may rewrite `messages` before the built-in
@@ -49,7 +49,7 @@ where
         &self,
         messages: Vec<Message>,
         cancellation: &CancellationToken,
-    ) -> anyhow::Result<Option<ProviderEventStream>> {
+    ) -> anyhow::Result<Option<ModelEventStream>> {
         let provider = Arc::clone(&self.provider);
         let cancellation = cancellation.clone();
 
@@ -121,8 +121,8 @@ where
                         return Ok(RequestAttempt::Interrupted);
                     }
 
-                    let completed = matches!(&signal, ProviderSignal::Completed { .. });
-                    had_output |= !matches!(&signal, ProviderSignal::Unsupported);
+                    let completed = matches!(&signal, ModelSignal::Completed { .. });
+                    had_output |= !matches!(&signal, ModelSignal::Unsupported);
 
                     if let Err(error) = self
                         .handle_signal(&signal, &mut batch, metrics, cancellation)

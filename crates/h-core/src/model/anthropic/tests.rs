@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     config::ReasoningEffort,
     context::{SearchAction, SearchStatus},
-    event::{CompletedReason, ProviderSignal, Usage},
+    event::{CompletedReason, ModelSignal, Usage},
 };
 use anthropic_rust_sdk::RawMessageStreamEvent;
 
@@ -133,7 +133,7 @@ fn thinking_deltas_are_saved_with_their_signature() {
         .unwrap();
 
     let signals = parser.push(stop(0)).unwrap();
-    let [ProviderSignal::Reasoning(state)] = signals.as_slice() else {
+    let [ModelSignal::Reasoning(state)] = signals.as_slice() else {
         panic!("expected one reasoning signal");
     };
     let block = serde_json::from_slice::<Value>(state).unwrap();
@@ -178,7 +178,7 @@ fn tool_json_deltas_emit_one_complete_call() {
         .unwrap();
 
     let signals = parser.push(stop(1)).unwrap();
-    let [ProviderSignal::ToolCallStarted(call)] = signals.as_slice() else {
+    let [ModelSignal::ToolCallStarted(call)] = signals.as_slice() else {
         panic!("expected one tool call");
     };
 
@@ -220,12 +220,12 @@ fn search_blocks_emit_running_and_completed_searches() {
     parser.push(start(3, result.clone())).unwrap();
     let completed = parser.push(stop(3)).unwrap();
 
-    let [ProviderSignal::Search(running)] = running.as_slice() else {
+    let [ModelSignal::Search(running)] = running.as_slice() else {
         panic!("expected a running search");
     };
     assert_eq!(running.status(), SearchStatus::Running);
 
-    let [ProviderSignal::Search(completed)] = completed.as_slice() else {
+    let [ModelSignal::Search(completed)] = completed.as_slice() else {
         panic!("expected a completed search");
     };
     assert_eq!(completed.status(), SearchStatus::Succeeded);
@@ -256,7 +256,7 @@ fn message_stop_uses_the_anthropic_stop_reason() {
 
     assert!(matches!(
         signals.as_slice(),
-        [ProviderSignal::Completed {
+        [ModelSignal::Completed {
             reason: CompletedReason::NeedCall,
             usage: None,
         }]
@@ -297,7 +297,7 @@ fn completed_carries_usage_split_across_start_and_delta() {
     // the cache split is carried alongside.
     assert!(matches!(
         signals.as_slice(),
-        [ProviderSignal::Completed {
+        [ModelSignal::Completed {
             reason: CompletedReason::Final,
             usage: Some(Usage {
                 input_tokens: 620,
@@ -317,7 +317,7 @@ fn missing_usage_leaves_the_completed_signal_without_one() {
 
     assert!(matches!(
         signals.as_slice(),
-        [ProviderSignal::Completed {
+        [ModelSignal::Completed {
             reason: CompletedReason::Final,
             usage: None,
         }]
@@ -354,7 +354,7 @@ fn thinking_configuration_tracks_reasoning_effort() {
 
 #[test]
 fn tool_schemas_are_sanitized_before_registration() {
-    let tool = AnthropicProvider::compile_tool(ToolDefinition {
+    let tool = AnthropicModel::compile_tool(ToolDefinition {
         name: "get_outgoing_calls".to_owned(),
         description: "Get outgoing calls.".to_owned(),
         arguments: json!({
@@ -374,8 +374,8 @@ fn tool_schemas_are_sanitized_before_registration() {
 
 #[test]
 fn compact_runs_on_the_configured_compact_model_when_set() {
-    let provider = AnthropicProvider::from_config(
-        AnthropicProviderConfig::new(
+    let provider = AnthropicModel::from_config(
+        AnthropicModelConfig::new(
             "https://example.com",
             Some("key".to_owned()),
             None,
@@ -396,7 +396,7 @@ fn compact_runs_on_the_configured_compact_model_when_set() {
 
 #[test]
 fn compact_falls_back_to_the_conversation_model_when_unset() {
-    let provider = AnthropicProvider::from_config(AnthropicProviderConfig::new(
+    let provider = AnthropicModel::from_config(AnthropicModelConfig::new(
         "https://example.com",
         Some("key".to_owned()),
         None,
@@ -415,7 +415,7 @@ fn compact_falls_back_to_the_conversation_model_when_unset() {
 
 #[test]
 fn compacted_state_replays_as_a_marked_user_message() {
-    let state = AnthropicProvider::compaction("Continue implementing the provider.").unwrap();
+    let state = AnthropicModel::compaction("Continue implementing the provider.").unwrap();
     let messages = vec![
         Message::System("system prompt".to_owned()),
         Message::Compaction(Compaction::new(state, Some(42))),

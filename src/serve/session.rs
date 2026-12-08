@@ -513,8 +513,8 @@ mod tests {
     use h_core::{
         agent::Agent,
         context::Message,
-        event::{CompletedReason, ProviderSignal},
-        provider::{Provider, ProviderEventStream},
+        event::{CompletedReason, ModelSignal},
+        model::{Model, ModelEventStream},
         tool::ToolDefinition,
     };
     use serde_json::json;
@@ -523,7 +523,7 @@ mod tests {
     use h_core::interaction::Bridge;
 
     fn test_manager(
-        rounds: Vec<Vec<ProviderSignal>>,
+        rounds: Vec<Vec<ModelSignal>>,
     ) -> (SessionManager, mpsc::UnboundedReceiver<String>, PathBuf) {
         let archive = std::env::temp_dir().join(format!("h-serve-test-{}", uuid::Uuid::new_v4()));
         let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
@@ -568,8 +568,8 @@ mod tests {
     #[tokio::test]
     async fn create_streams_startup_and_submit_streams_the_reply() {
         let (mut manager, mut rx, archive) = test_manager(vec![vec![
-            ProviderSignal::TextDelta("hello from the fake".to_owned()),
-            ProviderSignal::Completed {
+            ModelSignal::TextDelta("hello from the fake".to_owned()),
+            ModelSignal::Completed {
                 reason: CompletedReason::Final,
                 usage: None,
             },
@@ -623,7 +623,7 @@ mod tests {
     async fn ask_question_round_trips_through_the_bridge() {
         let (mut manager, mut rx, archive) = test_manager(vec![
             vec![
-                ProviderSignal::ToolCallStarted(h_core::tool::ToolCall::new(
+                ModelSignal::ToolCallStarted(h_core::tool::ToolCall::new(
                     "call-1",
                     "ask",
                     json!({
@@ -631,14 +631,14 @@ mod tests {
                         "options": [{ "label": "first" }, { "label": "second" }],
                     }),
                 )),
-                ProviderSignal::Completed {
+                ModelSignal::Completed {
                     reason: CompletedReason::NeedCall,
                     usage: None,
                 },
             ],
             vec![
-                ProviderSignal::TextDelta("the user picked first".to_owned()),
-                ProviderSignal::Completed {
+                ModelSignal::TextDelta("the user picked first".to_owned()),
+                ModelSignal::Completed {
                     reason: CompletedReason::Final,
                     usage: None,
                 },
@@ -688,8 +688,8 @@ mod tests {
     #[tokio::test]
     async fn close_archives_and_removes_the_session() {
         let (mut manager, mut rx, archive) = test_manager(vec![vec![
-            ProviderSignal::TextDelta("one turn".to_owned()),
-            ProviderSignal::Completed {
+            ModelSignal::TextDelta("one turn".to_owned()),
+            ModelSignal::Completed {
                 reason: CompletedReason::Final,
                 usage: None,
             },
@@ -743,8 +743,8 @@ mod tests {
     #[tokio::test]
     async fn attach_replays_the_transcript() {
         let (mut manager, mut rx, archive) = test_manager(vec![vec![
-            ProviderSignal::TextDelta("the answer".to_owned()),
-            ProviderSignal::Completed {
+            ModelSignal::TextDelta("the answer".to_owned()),
+            ModelSignal::Completed {
                 reason: CompletedReason::Final,
                 usage: None,
             },
@@ -797,12 +797,12 @@ mod tests {
     #[tokio::test]
     async fn shutdown_closes_every_session() {
         let (mut manager, mut rx, archive) = test_manager(vec![vec![
-            ProviderSignal::ToolCallStarted(h_core::tool::ToolCall::new(
+            ModelSignal::ToolCallStarted(h_core::tool::ToolCall::new(
                 "call-1",
                 "ask",
                 json!({ "question": "block forever?", "options": [{ "label": "wait" }] }),
             )),
-            ProviderSignal::Completed {
+            ModelSignal::Completed {
                 reason: CompletedReason::NeedCall,
                 usage: None,
             },
@@ -843,7 +843,7 @@ mod tests {
 
     /// Builds sessions from a scripted provider, so no live API is involved.
     struct FakeBuilder {
-        rounds: Arc<Mutex<VecDeque<Vec<ProviderSignal>>>>,
+        rounds: Arc<Mutex<VecDeque<Vec<ModelSignal>>>>,
         archive_dir: PathBuf,
     }
 
@@ -887,12 +887,12 @@ mod tests {
     }
 
     struct ScriptedProvider {
-        rounds: Arc<Mutex<VecDeque<Vec<ProviderSignal>>>>,
+        rounds: Arc<Mutex<VecDeque<Vec<ModelSignal>>>>,
     }
 
     #[async_trait]
-    impl Provider for ScriptedProvider {
-        fn model(&self) -> &str {
+    impl Model for ScriptedProvider {
+        fn name(&self) -> &str {
             "fake-model"
         }
 
@@ -904,7 +904,7 @@ mod tests {
             Ok(())
         }
 
-        async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+        async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
             let round = self
                 .rounds
                 .lock()

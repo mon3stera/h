@@ -13,7 +13,7 @@ async fn reasoning_signals_are_stored_without_view_content() {
 
     agent
         .handle_signal(
-            &ProviderSignal::Reasoning(reasoning.clone()),
+            &ModelSignal::Reasoning(reasoning.clone()),
             &mut batch,
             &mut metrics,
             &cancellation(),
@@ -54,7 +54,7 @@ async fn search_signals_are_stored_and_sent_to_the_view() {
 
     agent
         .handle_signal(
-            &ProviderSignal::Search(search.clone()),
+            &ModelSignal::Search(search.clone()),
             &mut batch,
             &mut metrics,
             &cancellation(),
@@ -122,11 +122,11 @@ async fn every_call_precedes_every_result_from_the_same_response() {
     let provider = SignalProvider::new(
         [
             vec![
-                ProviderSignal::Reasoning(reasoning.clone()),
-                ProviderSignal::TextDelta("I will inspect the environment.".to_owned()),
-                ProviderSignal::ToolCallStarted(ToolCall::new("call-1", "missing", json!({}))),
-                ProviderSignal::ToolCallStarted(ToolCall::new("call-2", "missing", json!({}))),
-                ProviderSignal::ToolCallStarted(ToolCall::new("call-3", "missing", json!({}))),
+                ModelSignal::Reasoning(reasoning.clone()),
+                ModelSignal::TextDelta("I will inspect the environment.".to_owned()),
+                ModelSignal::ToolCallStarted(ToolCall::new("call-1", "missing", json!({}))),
+                ModelSignal::ToolCallStarted(ToolCall::new("call-2", "missing", json!({}))),
+                ModelSignal::ToolCallStarted(ToolCall::new("call-3", "missing", json!({}))),
                 completed(CompletedReason::NeedCall),
             ],
             vec![completed(CompletedReason::Final)],

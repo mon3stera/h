@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::command::Command;
 use crate::context::Message;
 use crate::event::Usage;
-use crate::provider::ProviderEventStream;
+use crate::model::ModelEventStream;
 use crate::tool::{ToolCall, ToolCallResult};
 
 chorda::pipelines! {
@@ -24,7 +24,7 @@ chorda::pipelines! {
     /// calling `next`, observe the final list, or veto the request by resolving
     /// without calling `next`. The built-in behavior opens the stream; `Ok(None)`
     /// means the cancellation token fired first.
-    pub AgentPreRequest: Vec<Message> => anyhow::Result<Option<ProviderEventStream>>
+    pub AgentPreRequest: Vec<Message> => anyhow::Result<Option<ModelEventStream>>
         = "h/agent/pre-request";
 
     /// Wrapped around every tool call. `Input` is the call the model requested;

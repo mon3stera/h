@@ -38,7 +38,7 @@ fn sanitizes_schemars_schema_for_openai_strict_tools() {
         }
     });
 
-    let sanitized = OpenAIProvider::sanitize_schema(&schema).unwrap();
+    let sanitized = OpenAIModel::sanitize_schema(&schema).unwrap();
 
     assert_eq!(
         sanitized,
@@ -71,7 +71,7 @@ fn sanitizes_schemars_schema_for_openai_strict_tools() {
 
 #[test]
 fn uses_non_strict_mode_for_open_object_properties() {
-    let tool = OpenAIProvider::compile_tool(ToolDefinition {
+    let tool = OpenAIModel::compile_tool(ToolDefinition {
         name: "get_outgoing_calls".to_owned(),
         description: "Get outgoing calls.".to_owned(),
         arguments: json!({
@@ -97,7 +97,7 @@ fn uses_non_strict_mode_for_open_object_properties() {
 #[test]
 fn sanitizes_write_file_schema_for_openai_strict_tools() {
     let schema = serde_json::to_value(schemars::schema_for!(WriteFileToolArgs)).unwrap();
-    let sanitized = OpenAIProvider::sanitize_schema(&schema).unwrap();
+    let sanitized = OpenAIModel::sanitize_schema(&schema).unwrap();
 
     assert_eq!(
         sanitized,
@@ -129,7 +129,7 @@ fn lowers_bash_tagged_union_for_openai_strict_tools() {
     let schema = serde_json::to_value(schemars::schema_for!(BashToolArgs)).unwrap();
     assert!(schema.get("oneOf").is_some());
 
-    let sanitized = OpenAIProvider::sanitize_schema(&schema).unwrap();
+    let sanitized = OpenAIModel::sanitize_schema(&schema).unwrap();
     let description = sanitized["description"].as_str().unwrap();
 
     assert_eq!(sanitized["type"], "object");
@@ -198,7 +198,7 @@ fn lowers_documented_const_enum_and_aggregates_descriptions() {
         ]
     });
 
-    let sanitized = OpenAIProvider::sanitize_schema(&schema).unwrap();
+    let sanitized = OpenAIModel::sanitize_schema(&schema).unwrap();
 
     assert_eq!(sanitized["type"], "string");
     assert_eq!(sanitized["enum"], json!(["alpha", "beta"]));
@@ -238,7 +238,7 @@ fn lowers_nested_tagged_union() {
         "required": ["operation"]
     });
 
-    let sanitized = OpenAIProvider::sanitize_schema(&schema).unwrap();
+    let sanitized = OpenAIModel::sanitize_schema(&schema).unwrap();
     let operation = &sanitized["properties"]["operation"];
 
     assert_eq!(operation["type"], "object");
@@ -283,13 +283,13 @@ fn rejects_unsupported_and_incompatible_one_of_schemas() {
     });
 
     assert!(
-        OpenAIProvider::sanitize_schema(&arbitrary)
+        OpenAIModel::sanitize_schema(&arbitrary)
             .unwrap_err()
             .to_string()
             .contains("does not support oneOf")
     );
     assert!(
-        OpenAIProvider::sanitize_schema(&incompatible)
+        OpenAIModel::sanitize_schema(&incompatible)
             .unwrap_err()
             .to_string()
             .contains("incompatible schemas")

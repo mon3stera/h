@@ -4,10 +4,10 @@ use async_openai::{error::OpenAIError, types::responses::OutputItem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::OpenAIProvider;
+use super::OpenAIModel;
 use crate::{
     context::Message,
-    provider::{Compaction, Completion},
+    model::{Compaction, Completion},
 };
 
 pub(super) const COMPACT_PROMPT: &str = "Create a concise continuation state from the conversation. \
@@ -59,7 +59,7 @@ pub(super) struct CompactResponse {
     pub(super) output: Vec<Value>,
 }
 
-impl OpenAIProvider {
+impl OpenAIModel {
     pub(super) fn build_summary_request(
         &self,
         input: Vec<Value>,

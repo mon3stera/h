@@ -10,14 +10,14 @@ use h_core::{
     loop_plugin::{
         AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
     },
+    model::{
+        LlmService, ModelLlmRuntime,
+        anthropic::{AnthropicModel, AnthropicModelConfig},
+        openai::{OpenAIModel, OpenAIModelConfig, supports_prompt_cache_key},
+    },
     plugin::{
         CoreToolsPlugin, HarnessPromptPlugin, InstructionsPlugin, PromptSink, SkillsPlugin,
         WorkspacePlugin,
-    },
-    provider::{
-        LlmService, ProviderLlmRuntime,
-        anthropic::{AnthropicProvider, AnthropicProviderConfig},
-        openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
     },
     tool::ToolSink,
 };
@@ -27,7 +27,7 @@ mod bootstrap;
 mod cli;
 mod config;
 mod logger;
-mod provider;
+mod model;
 mod serve;
 
 use bootstrap::Bootstrap;
@@ -207,7 +207,7 @@ async fn run_dream(args: cli::DreamArgs) -> anyhow::Result<()> {
 /// The provider and loop parameters selected from the configuration, before
 /// any kernel exists.
 struct SelectedProfile {
-    provider: provider::Client,
+    provider: model::Client,
     llm_service: LlmService,
     context_window: usize,
     auto_compact_token_limit: usize,
@@ -219,10 +219,11 @@ struct SelectedProfile {
 async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile> {
     let mut config = Config::load().await?;
     config.select(profile)?;
+    let aux_model = config.compact_model().map(str::to_owned);
 
     let (provider, llm_service, provider_name) = match config.profile() {
         ProfileConfig::OpenAI(openai) => {
-            let mut openai_config = OpenAIProviderConfig::new(
+            let mut openai_config = OpenAIModelConfig::new(
                 openai.base_url(),
                 openai.bearer_token(),
                 config.model(),
@@ -235,16 +236,18 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
                 openai_config = openai_config.with_compact_model(compact_model);
             }
 
-            let runtime_provider =
-                provider::Client::OpenAI(OpenAIProvider::from_config(openai_config.clone()));
+            let runtime_model =
+                model::Client::OpenAI(OpenAIModel::from_config(openai_config.clone()));
             (
-                provider::Client::OpenAI(OpenAIProvider::from_config(openai_config)),
-                LlmService(Arc::new(ProviderLlmRuntime::new(runtime_provider))),
+                model::Client::OpenAI(OpenAIModel::from_config(openai_config)),
+                LlmService(Arc::new(
+                    ModelLlmRuntime::new(runtime_model).with_aux_model(aux_model),
+                )),
                 openai.name().to_owned(),
             )
         }
         ProfileConfig::Anthropic(anthropic) => {
-            let mut anthropic_config = AnthropicProviderConfig::new(
+            let mut anthropic_config = AnthropicModelConfig::new(
                 anthropic.base_url(),
                 anthropic.api_key().map(str::to_owned),
                 anthropic.auth_token().map(str::to_owned),
@@ -255,12 +258,13 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
                 anthropic_config = anthropic_config.with_compact_model(compact_model);
             }
 
-            let runtime_provider = provider::Client::Anthropic(AnthropicProvider::from_config(
-                anthropic_config.clone(),
-            )?);
+            let runtime_model =
+                model::Client::Anthropic(AnthropicModel::from_config(anthropic_config.clone())?);
             (
-                provider::Client::Anthropic(AnthropicProvider::from_config(anthropic_config)?),
-                LlmService(Arc::new(ProviderLlmRuntime::new(runtime_provider))),
+                model::Client::Anthropic(AnthropicModel::from_config(anthropic_config)?),
+                LlmService(Arc::new(
+                    ModelLlmRuntime::new(runtime_model).with_aux_model(aux_model),
+                )),
                 anthropic.name().to_owned(),
             )
         }
@@ -449,7 +453,7 @@ pub(crate) async fn build_session(
     )))))
     .await;
 
-    let bootstrap_fn: LoopBootstrap<provider::Client> =
+    let bootstrap_fn: LoopBootstrap<model::Client> =
         Box::new(move |agent| Box::pin(bootstrap_agent(agent, prompts, id, bootstrap)));
 
     let loop_fiber = root.register(AgentLoopPlugin::new(
@@ -564,7 +568,7 @@ pub(crate) async fn build_session(
 /// The session bootstrap: resume, or seed the system prompt from the
 /// plugin-contributed fragments, global prompts, skills, and the workspace.
 async fn bootstrap_agent(
-    agent: &mut Agent<provider::Client>,
+    agent: &mut Agent<model::Client>,
     prompts: PromptSink,
     id: Option<String>,
     bootstrap: Bootstrap,

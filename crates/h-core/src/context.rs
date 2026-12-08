@@ -28,7 +28,7 @@ pub use self::{
 };
 use crate::{
     event::Usage,
-    provider::{Compaction, Identity},
+    model::{Compaction, Identity},
     tool::ToolRegistry,
 };
 

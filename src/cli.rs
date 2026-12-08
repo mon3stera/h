@@ -2,7 +2,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use h_core::{
     context::{SessionMeta, list_sessions},
-    provider::Identity,
+    model::Identity,
 };
 use h_tui::resume::{ResumeEntry, pick_session};
 
@@ -181,7 +181,7 @@ pub async fn resolve_session(args: &Args) -> anyhow::Result<Session> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use h_core::provider::Protocol;
+    use h_core::model::Protocol;
 
     use super::*;
 

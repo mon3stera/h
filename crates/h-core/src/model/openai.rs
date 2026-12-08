@@ -12,8 +12,8 @@ use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 
 use crate::{
     context::Message,
-    event::ProviderSignal,
-    provider::{Compaction, Completion, Identity, Protocol, Provider, ProviderEventStream},
+    event::ModelSignal,
+    model::{Compaction, Completion, Identity, Model, ModelEventStream, Protocol},
     tool::ToolDefinition,
 };
 
@@ -26,7 +26,7 @@ mod tool_schema;
 
 use compact::{CompactMode, CompactRequest, CompactResponse, is_unsupported_compact_error};
 use config::reasoning_effort_name;
-pub use config::{OpenAIProviderConfig, supports_prompt_cache_key};
+pub use config::{OpenAIModelConfig, supports_prompt_cache_key};
 use convert::{cache_write_tokens, patch};
 
 fn is_ignorable_stream_event(error: &OpenAIError) -> bool {
@@ -40,8 +40,8 @@ fn is_ignorable_stream_event(error: &OpenAIError) -> bool {
         .is_some_and(|event_type| event_type == "response.metadata")
 }
 
-pub struct OpenAIProvider {
-    config: OpenAIProviderConfig,
+pub struct OpenAIModel {
+    config: OpenAIModelConfig,
     client: Client<OpenAIConfig>,
     tools: Vec<OpenAITool>,
     compact_mode: Mutex<CompactMode>,
@@ -59,8 +59,8 @@ struct ResponseRequest {
     prompt_cache_key: Option<String>,
 }
 
-impl OpenAIProvider {
-    pub fn from_config(config: OpenAIProviderConfig) -> Self {
+impl OpenAIModel {
+    pub fn from_config(config: OpenAIModelConfig) -> Self {
         Self::build(
             config,
             vec![async_openai::types::responses::Tool::WebSearch(
@@ -69,11 +69,11 @@ impl OpenAIProvider {
         )
     }
 
-    pub(crate) fn from_config_without_builtin_tools(config: OpenAIProviderConfig) -> Self {
+    pub(crate) fn from_config_without_builtin_tools(config: OpenAIModelConfig) -> Self {
         Self::build(config, Vec::new())
     }
 
-    fn build(config: OpenAIProviderConfig, tools: Vec<OpenAITool>) -> Self {
+    fn build(config: OpenAIModelConfig, tools: Vec<OpenAITool>) -> Self {
         let client_config = OpenAIConfig::new()
             .with_api_base(&config.base_url)
             .with_api_key(&config.bearer_token);
@@ -105,8 +105,8 @@ impl OpenAIProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for OpenAIProvider {
-    fn model(&self) -> &str {
+impl Model for OpenAIModel {
+    fn name(&self) -> &str {
         &self.config.model
     }
 
@@ -206,40 +206,35 @@ impl Provider for OpenAIProvider {
         Ok(Some(Compaction::new(state, Some(total_tokens))))
     }
 
-    async fn complete(
-        &self,
-        model: Option<&str>,
-        messages: &[Message],
-    ) -> anyhow::Result<Option<Completion>> {
+    async fn complete(&self, messages: &[Message]) -> anyhow::Result<Option<Completion>> {
         let input = Self::input(messages)?;
         if input.is_empty() {
             return Ok(None);
         }
-        let target_model = model.unwrap_or_else(|| self.config.compact_model());
-        self.complete_with_model(target_model, input)
+        self.complete_with_model(&self.config.model, input)
             .await
             .map(Some)
     }
 
-    fn spawn_subagent_provider(
-        &self,
-        model_override: Option<&str>,
-    ) -> anyhow::Result<Option<Box<dyn Provider>>> {
+    fn with_model(&self, model: &str) -> anyhow::Result<Option<Box<dyn Model>>> {
         let mut config = self.config.clone();
-        let target_model = model_override
-            .unwrap_or_else(|| self.config.compact_model())
-            .to_owned();
-        if !supports_prompt_cache_key(&target_model) {
+        if !supports_prompt_cache_key(model) {
             config.prompt_cache_key = None;
         }
-        config.model = target_model;
+        config.model = model.to_owned();
 
         Ok(Some(Box::new(Self::from_config_without_builtin_tools(
             config,
         ))))
     }
 
-    async fn stream(&self, messages: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    fn without_builtin_tools(&self) -> anyhow::Result<Option<Box<dyn Model>>> {
+        Ok(Some(Box::new(Self::from_config_without_builtin_tools(
+            self.config.clone(),
+        ))))
+    }
+
+    async fn stream(&self, messages: &[Message]) -> anyhow::Result<ModelEventStream> {
         let message_count = messages.len();
         let tool_count = self.tools.len();
         let input = Self::input(messages)?;
@@ -272,7 +267,7 @@ impl Provider for OpenAIProvider {
                             Ok(signal) => signal,
                             Err(error) => return Some(Err(error)),
                         };
-                        if let ProviderSignal::Completed {
+                        if let ModelSignal::Completed {
                             usage: Some(usage), ..
                         } = &mut signal
                         {

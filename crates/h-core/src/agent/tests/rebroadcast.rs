@@ -3,7 +3,7 @@
 use super::*;
 use crate::interaction::Bridge;
 
-fn adopt_core_tools<P: Provider>(agent: &mut Agent<P>) {
+fn adopt_core_tools<P: Model>(agent: &mut Agent<P>) {
     let sink = crate::tool::ToolSink::new();
     crate::plugin::push_core_tools(&sink, Bridge::new().0).unwrap();
     agent.adopt_tools(&sink);
@@ -30,7 +30,7 @@ async fn a_silent_tool_call_leaves_no_empty_assistant_turn() {
     // anything, which is all this needs to reach both boundaries.
     agent
         .handle_signal(
-            &ProviderSignal::ToolCallStarted(ToolCall::new("call-1", "no_such_tool", json!({}))),
+            &ModelSignal::ToolCallStarted(ToolCall::new("call-1", "no_such_tool", json!({}))),
             &mut batch,
             &mut metrics,
             &cancellation(),

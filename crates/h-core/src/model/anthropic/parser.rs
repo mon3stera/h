@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     context::{Search, SearchAction, SearchSource, SearchStatus},
-    event::{CompletedReason, ProviderSignal, Usage},
+    event::{CompletedReason, ModelSignal, Usage},
     tool::ToolCall,
 };
 
@@ -62,7 +62,7 @@ impl EventParser {
     pub(super) fn push(
         &mut self,
         event: RawMessageStreamEvent,
-    ) -> anyhow::Result<Vec<ProviderSignal>> {
+    ) -> anyhow::Result<Vec<ModelSignal>> {
         match event.event_type.as_str() {
             "content_block_start" => self.start(event.fields),
             "content_block_delta" => self.delta(event.fields),
@@ -110,7 +110,7 @@ impl EventParser {
                     _ => None,
                 };
 
-                Ok(vec![ProviderSignal::Completed {
+                Ok(vec![ModelSignal::Completed {
                     reason: if need_call {
                         CompletedReason::NeedCall
                     } else {
@@ -132,7 +132,7 @@ impl EventParser {
         }
     }
 
-    fn start(&mut self, fields: Value) -> anyhow::Result<Vec<ProviderSignal>> {
+    fn start(&mut self, fields: Value) -> anyhow::Result<Vec<ModelSignal>> {
         let index = index(&fields);
         let content = fields
             .get("content_block")
@@ -142,7 +142,7 @@ impl EventParser {
             .get("text")
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
-            .map(|text| ProviderSignal::TextDelta(text.to_owned()));
+            .map(|text| ModelSignal::TextDelta(text.to_owned()));
 
         self.blocks.insert(
             index,
@@ -155,7 +155,7 @@ impl EventParser {
         Ok(text.into_iter().collect())
     }
 
-    fn delta(&mut self, fields: Value) -> anyhow::Result<Vec<ProviderSignal>> {
+    fn delta(&mut self, fields: Value) -> anyhow::Result<Vec<ModelSignal>> {
         let (index, delta) = (
             index(&fields),
             fields
@@ -178,7 +178,7 @@ impl EventParser {
                     .unwrap_or_default();
                 append_field(&mut state.block, "text", text);
 
-                Ok(vec![ProviderSignal::TextDelta(text.to_owned())])
+                Ok(vec![ModelSignal::TextDelta(text.to_owned())])
             }
             "thinking_delta" => {
                 let thinking = delta
@@ -211,7 +211,7 @@ impl EventParser {
         }
     }
 
-    fn stop(&mut self, fields: Value) -> anyhow::Result<Vec<ProviderSignal>> {
+    fn stop(&mut self, fields: Value) -> anyhow::Result<Vec<ModelSignal>> {
         let index = index(&fields);
         let Some(mut state) = self.blocks.remove(&index) else {
             anyhow::bail!("content block stop references unknown index {index}")
@@ -229,7 +229,7 @@ impl EventParser {
         }
 
         match kind.as_str() {
-            "thinking" | "redacted_thinking" => Ok(vec![ProviderSignal::Reasoning(
+            "thinking" | "redacted_thinking" => Ok(vec![ModelSignal::Reasoning(
                 serde_json::to_vec(&state.block)?,
             )]),
             "tool_use" => {
@@ -250,7 +250,7 @@ impl EventParser {
                     tool_name = name
                 );
 
-                Ok(vec![ProviderSignal::ToolCallStarted(ToolCall::new(
+                Ok(vec![ModelSignal::ToolCallStarted(ToolCall::new(
                     id, name, input,
                 ))])
             }
@@ -260,7 +260,7 @@ impl EventParser {
         }
     }
 
-    fn start_search(&mut self, block: Value) -> anyhow::Result<Vec<ProviderSignal>> {
+    fn start_search(&mut self, block: Value) -> anyhow::Result<Vec<ModelSignal>> {
         let (id, name) = (required_str(&block, "id")?, required_str(&block, "name")?);
         if name != "web_search" {
             return Ok(Vec::new());
@@ -270,7 +270,7 @@ impl EventParser {
         let state = serde_json::to_vec(&vec![block.clone()])?;
         self.searches.insert(id.clone(), block);
 
-        Ok(vec![ProviderSignal::Search(Search::new(
+        Ok(vec![ModelSignal::Search(Search::new(
             id,
             SearchStatus::Running,
             action,
@@ -278,7 +278,7 @@ impl EventParser {
         ))])
     }
 
-    fn finish_search(&mut self, result: Value) -> anyhow::Result<Vec<ProviderSignal>> {
+    fn finish_search(&mut self, result: Value) -> anyhow::Result<Vec<ModelSignal>> {
         let id = required_str(&result, "tool_use_id")?;
         let Some(request) = self.searches.remove(&id) else {
             anyhow::bail!("web search result references unknown tool use {id}")
@@ -303,7 +303,7 @@ impl EventParser {
         });
         let state = serde_json::to_vec(&vec![request, result])?;
 
-        Ok(vec![ProviderSignal::Search(Search::new(
+        Ok(vec![ModelSignal::Search(Search::new(
             id, status, action, state,
         ))])
     }

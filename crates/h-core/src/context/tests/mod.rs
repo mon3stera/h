@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    provider::Protocol,
+    model::Protocol,
     tool::{FetchTool, FileBufferStore, GrepTool, ReadFileTool, Summary, WriteFileTool},
 };
 

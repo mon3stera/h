@@ -24,8 +24,8 @@ use crate::{
     agent::Agent,
     bus::EventBus,
     event::{AgentCommand, AgentViewEvent},
+    model::Model,
     pipeline::{AgentSessionClosed, SessionClosedEvent},
-    provider::Provider,
     tool::ToolSink,
 };
 use chorda::{Ctx, Dependency, Plugin, ServiceKey};
@@ -77,13 +77,13 @@ pub type LoopBootstrap<P> =
     Box<dyn for<'a> FnOnce(&'a mut Agent<P>) -> BoxFuture<'a, anyhow::Result<()>> + Send>;
 
 /// Runs the main agent loop on its own fiber.
-pub struct AgentLoopPlugin<P: Provider> {
+pub struct AgentLoopPlugin<P: Model> {
     provider: Mutex<Option<P>>,
     params: LoopParams,
     bootstrap: Mutex<Option<LoopBootstrap<P>>>,
 }
 
-impl<P: Provider> AgentLoopPlugin<P> {
+impl<P: Model> AgentLoopPlugin<P> {
     pub fn new(provider: P, params: LoopParams, bootstrap: LoopBootstrap<P>) -> Self {
         Self {
             provider: Mutex::new(Some(provider)),
@@ -94,7 +94,7 @@ impl<P: Provider> AgentLoopPlugin<P> {
 }
 
 #[chorda::async_trait]
-impl<P: Provider> Plugin for AgentLoopPlugin<P> {
+impl<P: Model> Plugin for AgentLoopPlugin<P> {
     fn name(&self) -> &str {
         "agent-loop"
     }
@@ -236,7 +236,7 @@ mod tests {
     use super::*;
     use crate::{
         context::Message,
-        event::{CompletedReason, ProviderSignal},
+        event::{CompletedReason, ModelSignal},
         input::UserInput,
         tool::ToolDefinition,
     };
@@ -248,8 +248,8 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl Provider for TextProvider {
-        fn model(&self) -> &str {
+    impl Model for TextProvider {
+        fn name(&self) -> &str {
             "test-model"
         }
 
@@ -264,15 +264,15 @@ mod tests {
         async fn stream(
             &self,
             _input: &[Message],
-        ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+        ) -> anyhow::Result<crate::model::ModelEventStream> {
             let request = self
                 .requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
             let signals = match request {
                 0 => vec![
-                    ProviderSignal::TextDelta("hello".to_owned()),
-                    ProviderSignal::Completed {
+                    ModelSignal::TextDelta("hello".to_owned()),
+                    ModelSignal::Completed {
                         reason: CompletedReason::Final,
                         usage: None,
                     },
@@ -481,8 +481,8 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl Provider for ToolCallThenDoneProvider {
-            fn model(&self) -> &str {
+        impl Model for ToolCallThenDoneProvider {
+            fn name(&self) -> &str {
                 "test-model"
             }
 
@@ -497,7 +497,7 @@ mod tests {
             async fn stream(
                 &self,
                 input: &[Message],
-            ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+            ) -> anyhow::Result<crate::model::ModelEventStream> {
                 self.seen_messages
                     .lock()
                     .expect("seen_messages lock")
@@ -506,19 +506,15 @@ mod tests {
                 let request = self.requests.fetch_add(1, Ordering::SeqCst);
                 let signals = match request {
                     0 => vec![
-                        ProviderSignal::ToolCallStarted(ToolCall::new(
-                            "call-1",
-                            "blocked",
-                            json!({}),
-                        )),
-                        ProviderSignal::Completed {
+                        ModelSignal::ToolCallStarted(ToolCall::new("call-1", "blocked", json!({}))),
+                        ModelSignal::Completed {
                             reason: CompletedReason::NeedCall,
                             usage: None,
                         },
                     ],
                     1 => vec![
-                        ProviderSignal::TextDelta("acknowledged".to_owned()),
-                        ProviderSignal::Completed {
+                        ModelSignal::TextDelta("acknowledged".to_owned()),
+                        ModelSignal::Completed {
                             reason: CompletedReason::Final,
                             usage: None,
                         },

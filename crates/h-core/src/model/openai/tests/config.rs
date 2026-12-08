@@ -42,8 +42,8 @@ fn prompt_cache_key_is_gated_on_the_model_family() {
 
 #[test]
 fn build_request_sends_the_cache_key_only_when_configured() {
-    let with_key = OpenAIProvider::from_config(
-        OpenAIProviderConfig::new(
+    let with_key = OpenAIModel::from_config(
+        OpenAIModelConfig::new(
             "https://example.com",
             "secret",
             "gpt-5.6-sol",
@@ -72,7 +72,7 @@ fn request_and_accessors_use_configured_reasoning_effort() {
     let request = provider.build_request(Vec::new()).unwrap();
     let value = serde_json::to_value(request).unwrap();
 
-    assert_eq!(provider.model(), "gpt-5.6-sol");
+    assert_eq!(provider.name(), "gpt-5.6-sol");
     assert_eq!(provider.thinking_effort(), Some("high"));
     assert_eq!(value["model"], "gpt-5.6-sol");
     assert_eq!(value["reasoning"]["effort"], "high");

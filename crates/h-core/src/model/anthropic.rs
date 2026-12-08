@@ -9,7 +9,7 @@ use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 
 use crate::{
     context::Message,
-    provider::{Compaction, Completion, Identity, Protocol, Provider, ProviderEventStream},
+    model::{Compaction, Completion, Identity, Model, ModelEventStream, Protocol},
     tool::ToolDefinition,
 };
 
@@ -19,7 +19,7 @@ mod parser;
 #[cfg(test)]
 mod tests;
 
-pub use config::AnthropicProviderConfig;
+pub use config::AnthropicModelConfig;
 use config::{effort_name, thinking};
 use conversation::{conversation, redact_images};
 use parser::EventParser;
@@ -37,8 +37,8 @@ const SUMMARY_OPEN: &str = "<context_summary>";
 const SUMMARY_CLOSE: &str = "</context_summary>";
 const SUMMARY_CONTINUE: &str = "Continue the pending task using the context above.";
 
-pub struct AnthropicProvider {
-    config: AnthropicProviderConfig,
+pub struct AnthropicModel {
+    config: AnthropicModelConfig,
     client: Anthropic,
     tools: Vec<Value>,
 }
@@ -49,8 +49,8 @@ struct StoredCompaction {
     messages: Vec<MessageParam>,
 }
 
-impl AnthropicProvider {
-    pub fn from_config(config: AnthropicProviderConfig) -> anyhow::Result<Self> {
+impl AnthropicModel {
+    pub fn from_config(config: AnthropicModelConfig) -> anyhow::Result<Self> {
         Self::build(
             config,
             vec![json!({
@@ -61,12 +61,12 @@ impl AnthropicProvider {
     }
 
     pub(crate) fn from_config_without_builtin_tools(
-        config: AnthropicProviderConfig,
+        config: AnthropicModelConfig,
     ) -> anyhow::Result<Self> {
         Self::build(config, Vec::new())
     }
 
-    fn build(config: AnthropicProviderConfig, tools: Vec<Value>) -> anyhow::Result<Self> {
+    fn build(config: AnthropicModelConfig, tools: Vec<Value>) -> anyhow::Result<Self> {
         let client = Anthropic::with_options(ClientOptions {
             api_key: config.api_key.clone(),
             auth_token: config.auth_token.clone(),
@@ -182,8 +182,8 @@ impl AnthropicProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for AnthropicProvider {
-    fn model(&self) -> &str {
+impl Model for AnthropicModel {
+    fn name(&self) -> &str {
         &self.config.model
     }
 
@@ -267,16 +267,12 @@ impl Provider for AnthropicProvider {
         Ok(Some(Compaction::new(state, Some(total_tokens))))
     }
 
-    async fn complete(
-        &self,
-        model: Option<&str>,
-        input: &[Message],
-    ) -> anyhow::Result<Option<Completion>> {
+    async fn complete(&self, input: &[Message]) -> anyhow::Result<Option<Completion>> {
         if input.is_empty() {
             return Ok(None);
         }
 
-        let target_model = model.unwrap_or_else(|| self.config.compact_model());
+        let target_model = self.config.model.as_str();
         let (system, messages) = conversation(input)?;
         let mut request =
             MessageCreateParams::new(target_model, MAX_COMPACT_OUTPUT_TOKENS, messages);
@@ -312,20 +308,21 @@ impl Provider for AnthropicProvider {
         }))
     }
 
-    fn spawn_subagent_provider(
-        &self,
-        model_override: Option<&str>,
-    ) -> anyhow::Result<Option<Box<dyn Provider>>> {
+    fn with_model(&self, model: &str) -> anyhow::Result<Option<Box<dyn Model>>> {
         let mut config = self.config.clone();
-        config.model = model_override
-            .unwrap_or_else(|| self.config.compact_model())
-            .to_owned();
+        config.model = model.to_owned();
         Ok(Some(Box::new(Self::from_config_without_builtin_tools(
             config,
         )?)))
     }
 
-    async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    fn without_builtin_tools(&self) -> anyhow::Result<Option<Box<dyn Model>>> {
+        Ok(Some(Box::new(Self::from_config_without_builtin_tools(
+            self.config.clone(),
+        )?)))
+    }
+
+    async fn stream(&self, input: &[Message]) -> anyhow::Result<ModelEventStream> {
         let (message_count, tool_count) = (input.len(), self.tools.len());
         let request = self.request(input)?;
         let events = match self.client.messages().create(request).await? {

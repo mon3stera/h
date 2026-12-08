@@ -95,7 +95,7 @@ pub struct Usage {
 }
 
 #[derive(Debug, Clone)]
-pub enum ProviderSignal {
+pub enum ModelSignal {
     TextDelta(String),
     Reasoning(Vec<u8>),
     Search(Search),

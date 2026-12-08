@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::Context as _;
 use h_core::{
     agent::Agent,
-    provider::Provider,
+    model::Model,
     tool::{DynTool, Summary, ToolDefinition, ToolOutput},
 };
 use serde_json::Value;
@@ -46,7 +46,7 @@ impl Runtime {
 
     pub fn register<P>(&self, agent: &mut Agent<P>) -> anyhow::Result<usize>
     where
-        P: Provider,
+        P: Model,
     {
         let mut count = 0;
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use h_core::{
-    provider::LlmService,
+    model::LlmService,
     tool::{
         DefaultPresenter, FileBufferStore, GrepPresenter, GrepTool, ReadFilePresenter,
         ReadFileTool, ToolOutput, ToolSink, TypedTool,

@@ -10,10 +10,10 @@ use async_openai::types::responses::{
 use serde_json::{Value, json};
 use tiktoken_rs::{bpe_for_model, o200k_base_singleton};
 
-use super::OpenAIProvider;
+use super::OpenAIModel;
 use crate::{
     context::{Message, Search, SearchAction, SearchSource, SearchStatus},
-    event::{CompletedReason, ProviderSignal, Usage},
+    event::{CompletedReason, ModelSignal, Usage},
     input::{InputPart, UserInput},
     tool::{ToolCall, ToolCallResult},
 };
@@ -37,8 +37,8 @@ fn redact_images(value: &mut Value) -> usize {
     }
 }
 
-impl OpenAIProvider {
-    pub(super) fn signal(event: ResponseStreamEvent) -> anyhow::Result<ProviderSignal> {
+impl OpenAIModel {
+    pub(super) fn signal(event: ResponseStreamEvent) -> anyhow::Result<ModelSignal> {
         match event {
             ResponseStreamEvent::ResponseOutputItemDone(done) => match done.item {
                 OutputItem::FunctionCall(call) => {
@@ -49,7 +49,7 @@ impl OpenAIProvider {
                     );
                     let arguments = serde_json::from_str(&call.arguments)?;
 
-                    Ok(ProviderSignal::ToolCallStarted(ToolCall::new(
+                    Ok(ModelSignal::ToolCallStarted(ToolCall::new(
                         call.call_id,
                         call.name,
                         arguments,
@@ -63,19 +63,19 @@ impl OpenAIProvider {
                         FunctionCallOutput::Content(content) => serde_json::to_value(content)?,
                     };
 
-                    Ok(ProviderSignal::ToolCallCompleted(ToolCallResult::success(
+                    Ok(ModelSignal::ToolCallCompleted(ToolCallResult::success(
                         call.call_id,
                         output,
                     )))
                 }
                 item @ OutputItem::Reasoning(_) => {
-                    Ok(ProviderSignal::Reasoning(serde_json::to_vec(&item)?))
+                    Ok(ModelSignal::Reasoning(serde_json::to_vec(&item)?))
                 }
-                OutputItem::WebSearchCall(call) => Ok(ProviderSignal::Search(search(call)?)),
-                _ => Ok(ProviderSignal::Unsupported),
+                OutputItem::WebSearchCall(call) => Ok(ModelSignal::Search(search(call)?)),
+                _ => Ok(ModelSignal::Unsupported),
             },
             ResponseStreamEvent::ResponseOutputTextDelta(delta) => {
-                Ok(ProviderSignal::TextDelta(delta.delta))
+                Ok(ModelSignal::TextDelta(delta.delta))
             }
             ResponseStreamEvent::ResponseCompleted(completed) => {
                 let need_call = completed
@@ -103,7 +103,7 @@ impl OpenAIProvider {
                     output_tokens = usage.map(|usage| usage.output_tokens),
                 );
 
-                Ok(ProviderSignal::Completed {
+                Ok(ModelSignal::Completed {
                     reason: if need_call {
                         CompletedReason::NeedCall
                     } else {
@@ -135,7 +135,7 @@ impl OpenAIProvider {
             ResponseStreamEvent::ResponseError(error) => {
                 anyhow::bail!("provider stream error: {}", error.message)
             }
-            _ => Ok(ProviderSignal::Unsupported),
+            _ => Ok(ModelSignal::Unsupported),
         }
     }
 

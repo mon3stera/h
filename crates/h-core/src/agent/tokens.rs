@@ -5,7 +5,7 @@ use super::{Agent, metrics::TurnMetrics};
 use crate::{
     context::Message,
     event::{AgentViewEvent, Usage},
-    provider::Provider,
+    model::Model,
 };
 
 /// The provider's exact measurement of the context at the moment its last
@@ -19,7 +19,7 @@ pub(super) struct AuthoritativeSnapshot {
 
 impl<P> Agent<P>
 where
-    P: Provider,
+    P: Model,
 {
     pub(super) fn estimate_request_tokens(&self, messages: &[Message]) -> Option<usize> {
         match self.provider.estimate_request_tokens(messages) {
