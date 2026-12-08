@@ -1,7 +1,7 @@
 //! Session lifecycle: archiving and autosave, session commands, resuming
 //! an archived session, and replaying the conversation onto the view.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde_json::Value;
 
@@ -137,6 +137,13 @@ where
     async fn start_session(&mut self) -> anyhow::Result<()> {
         self.archive().await?;
         self.context.start_session();
+        if self.tool.reset_expansions() {
+            let definitions = self.tool.definitions()?;
+            if let Some(provider) = Arc::get_mut(&mut self.provider) {
+                provider.reset_tools();
+                provider.define_tools(definitions)?;
+            }
+        }
         self.clear_authoritative();
         self.turn = NextTurn::Continue;
 

@@ -263,6 +263,50 @@ impl ToolSink {
         self.push_boxed_with_presenter(Box::new(tool), Box::new(presenter));
     }
 
+    /// Registers a tool whose full JSON schema is hidden by default until the
+    /// model invokes `tool_expand`. `summary` appears in the initial
+    /// `<deferred_tools>` catalog (falling back to the tool's first sentence).
+    pub fn push_deferred_boxed_with_presenter(
+        &self,
+        tool: Box<dyn DynTool>,
+        presenter: Box<dyn Presenter>,
+        summary: Option<String>,
+    ) {
+        let tool: Arc<dyn DynTool> = Arc::from(tool);
+        let presenter: Arc<dyn Presenter> = Arc::from(presenter);
+        self.catalog.insert(
+            Arc::clone(&tool),
+            Arc::clone(&presenter),
+            summary.as_deref(),
+        );
+        self.tools
+            .lock()
+            .expect("tool sink lock poisoned")
+            .push(ToolContribution {
+                tool,
+                presenter,
+                deferred: true,
+                summary,
+            });
+    }
+
+    pub fn push_deferred_with_presenter(
+        &self,
+        tool: impl DynTool + 'static,
+        presenter: impl Presenter + 'static,
+        summary: impl Into<String>,
+    ) {
+        self.push_deferred_boxed_with_presenter(
+            Box::new(tool),
+            Box::new(presenter),
+            Some(summary.into()),
+        );
+    }
+
+    pub fn push_deferred(&self, tool: impl DynTool + 'static, summary: impl Into<String>) {
+        self.push_deferred_with_presenter(tool, DefaultPresenter, summary);
+    }
+
     /// Drains every collected tool. Later pushes start a fresh batch.
     pub fn take(&self) -> Vec<ToolContribution> {
         std::mem::take(&mut *self.tools.lock().expect("tool sink lock poisoned"))
@@ -281,6 +325,7 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
+            expansion: Arc::new(Mutex::new(ExpansionState::default())),
         }
     }
 
@@ -292,7 +337,7 @@ impl ToolRegistry {
     }
 
     pub fn register_boxed(&mut self, tool: Box<dyn DynTool>) -> &mut Self {
-        self.insert_boxed(tool, Box::new(DefaultPresenter))
+        self.insert_shared(Arc::from(tool), Arc::new(DefaultPresenter), false, None)
     }
 
     pub fn register_boxed_with_presenter(
@@ -300,7 +345,7 @@ impl ToolRegistry {
         tool: Box<dyn DynTool>,
         presenter: Box<dyn Presenter>,
     ) -> &mut Self {
-        self.insert_boxed(tool, presenter)
+        self.insert_shared(Arc::from(tool), Arc::from(presenter), false, None)
     }
 
     pub fn register_with_presenter<T, P>(&mut self, tool: T, presenter: P) -> &mut Self
@@ -308,29 +353,114 @@ impl ToolRegistry {
         T: DynTool + 'static,
         P: Presenter + 'static,
     {
-        self.insert_boxed(Box::new(tool), Box::new(presenter))
+        self.insert_shared(Arc::new(tool), Arc::new(presenter), false, None)
     }
 
-    fn insert_boxed(&mut self, tool: Box<dyn DynTool>, presenter: Box<dyn Presenter>) -> &mut Self {
+    pub fn register_contribution(&mut self, contribution: ToolContribution) -> &mut Self {
+        self.insert_shared(
+            contribution.tool,
+            contribution.presenter,
+            contribution.deferred,
+            contribution.summary,
+        )
+    }
+
+    fn insert_shared(
+        &mut self,
+        tool: Arc<dyn DynTool>,
+        presenter: Arc<dyn Presenter>,
+        deferred: bool,
+        summary: Option<String>,
+    ) -> &mut Self {
         let name = tool.name().to_owned();
+        let resolved_summary = summary
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| first_sentence(tool.description()));
+
+        {
+            let mut state = self.expansion.lock().expect("tool expansion lock poisoned");
+            if deferred {
+                state.active.remove(&name);
+                state.deferred_catalog.insert(name.clone(), resolved_summary);
+            } else {
+                state.deferred_catalog.remove(&name);
+                state.active.insert(name.clone());
+            }
+        }
+
         let replaced = self
             .tools
-            .insert(name.clone(), RegisteredTool { tool, presenter })
+            .insert(
+                name.clone(),
+                RegisteredTool {
+                    tool,
+                    presenter,
+                    deferred,
+                },
+            )
             .is_some();
 
         tracing::debug!(
             event = "tool.registered",
             tool_name = name,
+            deferred,
             replaced,
             tool_count = self.tools.len()
         );
         self
     }
 
+    pub(crate) fn expansion_handle(&self) -> ToolExpansionHandle {
+        ToolExpansionHandle {
+            state: Arc::clone(&self.expansion),
+        }
+    }
+
+    pub fn has_deferred_tools(&self) -> bool {
+        !self
+            .expansion
+            .lock()
+            .expect("tool expansion lock poisoned")
+            .deferred_catalog
+            .is_empty()
+    }
+
+    pub fn deferred_catalog(&self) -> Vec<(String, String)> {
+        self.expansion
+            .lock()
+            .expect("tool expansion lock poisoned")
+            .deferred_catalog
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Pre-activates deferred tools (e.g. when resuming a session that already
+    /// expanded them) without queuing duplicate `pending_model_sync` entries,
+    /// because [`Self::definitions`] is called right after during startup.
+    pub fn preactivate_deferred(&self, names: impl IntoIterator<Item = String>) {
+        let mut state = self.expansion.lock().expect("tool expansion lock poisoned");
+        for name in names {
+            if state.deferred_catalog.contains_key(&name) {
+                state.active.insert(name);
+            }
+        }
+    }
+
+    /// Returns definitions for every currently active tool in deterministic
+    /// name order (keeping prompt-cache prefixes stable across restarts).
     pub fn definitions(&self) -> anyhow::Result<Vec<ToolDefinition>> {
-        let definitions = self
-            .tools
-            .values()
+        let mut active_names: Vec<String> = {
+            let mut state = self.expansion.lock().expect("tool expansion lock poisoned");
+            state.pending_model_sync.clear();
+            state.active.iter().cloned().collect()
+        };
+        active_names.sort();
+
+        let definitions = active_names
+            .iter()
+            .filter_map(|name| self.tools.get(name))
             .map(|registered| registered.tool.definition())
             .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -339,6 +469,38 @@ impl ToolRegistry {
             tool_count = definitions.len()
         );
         Ok(definitions)
+    }
+
+    /// Drains any deferred tools newly expanded since the previous model
+    /// request, preserving activation order so existing tools stay cache-hot.
+    pub fn take_newly_expanded_definitions(&self) -> anyhow::Result<Vec<ToolDefinition>> {
+        let newly_expanded: Vec<String> = {
+            let mut state = self.expansion.lock().expect("tool expansion lock poisoned");
+            std::mem::take(&mut state.pending_model_sync)
+        };
+        if newly_expanded.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        newly_expanded
+            .iter()
+            .filter_map(|name| self.tools.get(name))
+            .map(|registered| registered.tool.definition())
+            .collect()
+    }
+
+    /// Resets expanded deferred tools back to hidden (e.g. on `/clear`),
+    /// returning `true` if any deferred tools were active.
+    pub fn reset_expansions(&self) -> bool {
+        let mut state = self.expansion.lock().expect("tool expansion lock poisoned");
+        state.pending_model_sync.clear();
+        let mut changed = false;
+        for (name, registered) in &self.tools {
+            if registered.deferred && state.active.remove(name) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn present_running(&self, call: &ToolCall) -> Presentation {
@@ -405,7 +567,36 @@ impl ToolRegistry {
             );
         };
 
-        match registered.tool.call(call.arguments().clone()).await {
+        if registered.deferred {
+            let is_active = self
+                .expansion
+                .lock()
+                .expect("tool expansion lock poisoned")
+                .active
+                .contains(call.name());
+            if !is_active {
+                tracing::warn!(
+                    event = "tool.call.completed",
+                    outcome = "failure",
+                    error_class = "deferred_tool_not_expanded",
+                    duration_ms = started.elapsed().as_millis() as u64
+                );
+                return ToolCallResult::failure(
+                    call.id().clone(),
+                    format!(
+                        "Tool {:?} is deferred and not expanded yet. Call `tool_expand` with `names: [{:?}]` first to load its schema.",
+                        call.name(),
+                        call.name()
+                    ),
+                );
+            }
+        }
+
+        match registered
+            .tool
+            .call_with_progress(call.arguments().clone(), progress)
+            .await
+        {
             Ok(output) => {
                 tracing::info!(
                     event = "tool.call.completed",

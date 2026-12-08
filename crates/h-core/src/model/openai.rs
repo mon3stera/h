@@ -137,6 +137,10 @@ impl Model for OpenAIModel {
         Ok(())
     }
 
+    fn reset_tools(&mut self) {
+        self.tools.truncate(self.builtin_tool_count);
+    }
+
     fn estimate_request_tokens(&self, input: &[Message]) -> anyhow::Result<Option<usize>> {
         let (input_tokens, tools) = (
             self.estimate_messages(input)?,

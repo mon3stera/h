@@ -104,6 +104,11 @@ pub trait Model: Send + Sync + 'static {
 
     fn define_tools(&mut self, specs: Vec<ToolDefinition>) -> anyhow::Result<()>;
 
+    /// Drops dynamically defined tools while keeping any model-built-in server
+    /// tools (e.g. web search), used when `/clear` resets deferred tool
+    /// expansions for a fresh session.
+    fn reset_tools(&mut self) {}
+
     /// Estimates a normal request, including protocol-specific framing and tools.
     fn estimate_request_tokens(&self, _input: &[Message]) -> anyhow::Result<Option<usize>> {
         Ok(None)
@@ -163,6 +168,10 @@ impl Model for Box<dyn Model> {
 
     fn define_tools(&mut self, specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
         (**self).define_tools(specs)
+    }
+
+    fn reset_tools(&mut self) {
+        (**self).reset_tools()
     }
 
     fn estimate_request_tokens(&self, input: &[Message]) -> anyhow::Result<Option<usize>> {

@@ -174,10 +174,19 @@ pub fn push_core_tools(sink: &ToolSink, bridge: Bridge) -> anyhow::Result<()> {
     sink.push_with_presenter(AskTool::new(bridge), AskPresenter);
     sink.push_with_presenter(ReadFileTool::new(file_buffers.clone()), ReadFilePresenter);
     sink.push_with_presenter(WriteFileTool::new(file_buffers), WriteFilePresenter);
-    sink.push_with_presenter(FetchTool::new()?, FetchPresenter);
+    sink.push_deferred_with_presenter(
+        FetchTool::new()?,
+        FetchPresenter,
+        "Fetch a web page by URL and extract readable text.",
+    );
     sink.push_with_presenter(GrepTool, GrepPresenter);
     sink.push_with_presenter(EditTool, EditPresenter);
     sink.push_with_presenter(BashTool::new(), BashPresenter);
+    sink.push_deferred_with_presenter(
+        DisplayImageTool,
+        DisplayImagePresenter,
+        "Display a local image file (PNG/JPEG/WebP/GIF) inline in the terminal.",
+    );
 
     Ok(())
 }

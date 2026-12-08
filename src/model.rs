@@ -42,6 +42,13 @@ impl Model for Client {
         }
     }
 
+    fn reset_tools(&mut self) {
+        match self {
+            Self::OpenAI(model) => model.reset_tools(),
+            Self::Anthropic(model) => model.reset_tools(),
+        }
+    }
+
     fn estimate_request_tokens(&self, input: &[Message]) -> anyhow::Result<Option<usize>> {
         match self {
             Self::OpenAI(model) => model.estimate_request_tokens(input),

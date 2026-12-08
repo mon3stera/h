@@ -216,6 +216,10 @@ impl Model for AnthropicModel {
         Ok(())
     }
 
+    fn reset_tools(&mut self) {
+        self.tools.truncate(self.builtin_tool_count);
+    }
+
     fn estimate_request_tokens(&self, input: &[Message]) -> anyhow::Result<Option<usize>> {
         self.estimate(input, true).map(Some)
     }

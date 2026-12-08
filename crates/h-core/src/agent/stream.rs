@@ -77,6 +77,7 @@ where
         metrics: &mut TurnMetrics,
         cancellation: &CancellationToken,
     ) -> anyhow::Result<RequestAttempt> {
+        self.sync_expanded_tools()?;
         if !self.prepare_provider_context(metrics, cancellation).await {
             return Ok(RequestAttempt::Interrupted);
         }

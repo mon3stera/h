@@ -216,6 +216,16 @@ where
     }
 
     pub fn initialize(&mut self) -> anyhow::Result<()> {
+        if self.tool.has_deferred_tools() {
+            let handle = self.tool.expansion_handle();
+            self.tool_registry_mut().register_with_presenter(
+                crate::tool::ToolExpandTool::new(handle),
+                crate::tool::ToolExpandPresenter,
+            );
+            self.restore_expanded_tools_from_history();
+            self.ensure_deferred_tools_prompt();
+        }
+
         let definitions = self.tool.definitions()?;
 
         Arc::get_mut(&mut self.provider)
@@ -234,6 +244,73 @@ where
         self.refresh_token_count(None);
 
         Ok(())
+    }
+
+    /// Appends any deferred tools newly activated via `tool_expand` to the
+    /// model's active tool list before the next request, leaving existing tools
+    /// and the initial system prompt untouched.
+    pub(super) fn sync_expanded_tools(&mut self) -> anyhow::Result<()> {
+        let newly_expanded = self.tool.take_newly_expanded_definitions()?;
+        if newly_expanded.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(provider) = Arc::get_mut(&mut self.provider) {
+            provider.define_tools(newly_expanded)?;
+            self.clear_authoritative();
+        } else {
+            anyhow::bail!("cannot attach newly expanded tools while another stream holds the model");
+        }
+
+        Ok(())
+    }
+
+    fn ensure_deferred_tools_prompt(&mut self) {
+        let catalog = self.tool.deferred_catalog();
+        if catalog.is_empty() {
+            return;
+        }
+
+        let histories = self.context.histories_mut();
+        let system_end = histories
+            .iter()
+            .take_while(|msg| matches!(msg, crate::context::Message::System(_)))
+            .count();
+        let already_present = histories[..system_end].iter().any(|msg| {
+            matches!(
+                msg,
+                crate::context::Message::System(text) if text.contains("<deferred_tools>")
+            )
+        });
+        if !already_present {
+            histories.insert(
+                system_end,
+                crate::context::Message::System(crate::tool::format_deferred_tools_prompt(&catalog)),
+            );
+        }
+    }
+
+    fn restore_expanded_tools_from_history(&self) {
+        let mut names = Vec::new();
+        for msg in self.context.histories() {
+            if let crate::context::Message::ToolCall {
+                name, arguments, ..
+            } = msg
+            {
+                if name == crate::tool::TOOL_EXPAND_NAME {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments)
+                        && let Some(items) = value.get("names").and_then(serde_json::Value::as_array)
+                    {
+                        for item in items.iter().filter_map(serde_json::Value::as_str) {
+                            names.push(item.to_owned());
+                        }
+                    }
+                } else {
+                    names.push(name.clone());
+                }
+            }
+        }
+        self.tool.preactivate_deferred(names);
     }
 
     /// Runs the long-lived command loop for an interactive frontend.
