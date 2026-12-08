@@ -27,9 +27,9 @@ use crate::{
 pub const SUBAGENT_POLICY_PROMPT: &str = "\
 <subagents>
 You can delegate parallel or context-heavy subtasks (codebase exploration, code review, isolated implementation, log analysis) to depth-1 background subagents using the `subagent_*` tools:
-- `subagent_spawn(name, prompt, tools?, model?, reasoning_effort?, max_requests?)`: starts a subagent asynchronously in an isolated context and returns its `id` immediately. Grant only the tools it actually needs (defaults to `[\"read_file\", \"grep\"]`; `ask`, `subagent_*`, and `tool_expand` cannot be delegated). By default there is no step/request limit; only set `max_requests` if you explicitly want a hard budget. Spawn independent subagents in parallel when helpful.
+- `subagent_spawn(name, prompt, tools?, model?, reasoning_effort?, max_requests?)`: starts a subagent asynchronously in an isolated context and returns its `id` immediately. Grant only the tools it actually needs (defaults to `[\"read_file\", \"grep\"]`; `ask`, `subagent_*`, and `tool_expand` cannot be delegated). By default there is no step/request limit; only set `max_requests` if you explicitly want a hard budget. Spawn independent subagents in parallel when helpful, but keep the fan-out proportional: every subagent runs its own model stream and multiplies cost, so spawn only the workers the task actually needs.
 - `subagent_status(id?)`: inspect live progress, recent tool activity, token usage, final output, or errors without blocking.
-- `subagent_wait(ids?, wait_for?, timeout_secs?)`: wait for `\"any\"` or `\"all\"` subagents; returns early immediately if any watched subagent enters `error`.
+- `subagent_wait(ids?, wait_for?, timeout_secs?)`: wait for `\"any\"` or `\"all\"` subagents; returns early immediately if any watched subagent enters `error` during the wait (an error that predates the call does not short-circuit it), and reports `reason=\"removed\"` if a watched subagent is killed meanwhile.
 - `subagent_send(id, message)`: continue an idle/errored subagent with its preserved context.
 - `subagent_kill(id)`: cancel and remove a finished, stuck, or unwanted subagent (`\"all\"` clears all).
 
@@ -53,6 +53,12 @@ impl Plugin for SubagentPlugin {
         ]
     }
 
+    /// Declared up front, before the optional `LlmService` is known. chorda
+    /// treats an unfulfilled declaration as harmless — plugins that inject
+    /// `SubagentManagerService` start anyway and read `None` — so the
+    /// declaration only orders dependents behind this plugin's start. Which is
+    /// also why a profile without a model logs `subagent.plugin.disabled` and
+    /// then provides nothing: the tools are simply absent rather than broken.
     fn provides(&self) -> Vec<ServiceKey> {
         vec![ServiceKey::of::<SubagentManagerService>()]
     }

@@ -612,3 +612,162 @@ async fn wakeup_channel_full_preserves_notifications_instead_of_dropping() {
     manager.clear_all();
     kernel.dispose().await;
 }
+
+/// One dead sibling must not turn every later `wait` into an instant return:
+/// the caller covering a live agent still has to block for it.
+#[tokio::test]
+async fn wait_ignores_errors_that_predate_it_and_still_blocks_on_live_siblings() {
+    let kernel = Kernel::new();
+    let root = kernel.root_ctx();
+    let sink = ToolSink::new();
+    sink.push(DummyReadTool);
+
+    let llm = LlmService(Arc::new(FakeLlm::new(vec![
+        (
+            "failing-model",
+            vec![
+                Err("upstream 500".to_owned()),
+                Err("upstream 500".to_owned()),
+                Err("upstream 500".to_owned()),
+                Err("upstream 500".to_owned()),
+            ],
+            Duration::from_millis(5),
+        ),
+        (
+            "slow-model",
+            vec![Ok(vec![
+                ModelSignal::TextDelta("slow done".to_owned()),
+                ModelSignal::Completed {
+                    reason: CompletedReason::Final,
+                    usage: None,
+                },
+            ])],
+            Duration::from_millis(500),
+        ),
+    ])));
+
+    let manager = SubagentManager::new(sink.catalog(), llm, root.clone());
+    manager.set_main_turn_active(true);
+
+    let failing = manager
+        .spawn(SpawnSpec {
+            name: "FailingWorker".to_owned(),
+            prompt: "crash".to_owned(),
+            tools: Some(vec!["read_file".to_owned()]),
+            model: None,
+            reasoning_effort: None,
+            max_requests: None,
+        })
+        .unwrap();
+
+    // Let it reach `Error` *before* the wait starts.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = manager.status(Some(&failing.id)).unwrap().pop().unwrap();
+        if snap.state == SubagentRunState::Error {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the failing agent to die"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let slow = manager
+        .spawn(SpawnSpec {
+            name: "SlowWorker".to_owned(),
+            prompt: "work".to_owned(),
+            tools: Some(vec!["read_file".to_owned()]),
+            model: None,
+            reasoning_effort: None,
+            max_requests: None,
+        })
+        .unwrap();
+
+    let outcome = manager
+        .wait(
+            Some(vec![failing.id.clone(), slow.id.clone()]),
+            WaitMode::All,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome.reason, "all_settled",
+        "a pre-existing error must not short-circuit a wait that covers a live agent"
+    );
+    assert!(!outcome.has_error);
+    assert!(
+        outcome
+            .agents
+            .iter()
+            .any(|a| a.id == slow.id && a.state == SubagentRunState::Idle)
+    );
+
+    manager.clear_all();
+    kernel.dispose().await;
+}
+
+/// Killing an agent that a `wait` is watching must end that wait, not leave it
+/// burning the whole timeout on an id that no longer exists.
+#[tokio::test]
+async fn killing_a_subagent_during_a_wait_returns_removed_instead_of_timing_out() {
+    let kernel = Kernel::new();
+    let root = kernel.root_ctx();
+    let sink = ToolSink::new();
+    sink.push(DummyReadTool);
+
+    let llm = LlmService(Arc::new(FakeLlm::new(vec![(
+        "slow-model",
+        vec![Ok(vec![
+            ModelSignal::TextDelta("slow done".to_owned()),
+            ModelSignal::Completed {
+                reason: CompletedReason::Final,
+                usage: None,
+            },
+        ])],
+        Duration::from_secs(30),
+    )])));
+
+    let manager = SubagentManager::new(sink.catalog(), llm, root.clone());
+    manager.set_main_turn_active(true);
+
+    let spawned = manager
+        .spawn(SpawnSpec {
+            name: "DoomedWorker".to_owned(),
+            prompt: "take forever".to_owned(),
+            tools: Some(vec!["read_file".to_owned()]),
+            model: None,
+            reasoning_effort: None,
+            max_requests: None,
+        })
+        .unwrap();
+
+    let waiter = {
+        let manager = Arc::clone(&manager);
+        let id = spawned.id.clone();
+        tokio::spawn(async move {
+            manager
+                .wait(Some(vec![id]), WaitMode::All, Duration::from_secs(10))
+                .await
+        })
+    };
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    manager.kill(&spawned.id).unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("wait must wake up when its target is killed")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(outcome.reason, "removed");
+    assert!(outcome.agents.is_empty());
+    assert!(!outcome.timed_out);
+
+    manager.clear_all();
+    kernel.dispose().await;
+}

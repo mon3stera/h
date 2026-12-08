@@ -1,7 +1,7 @@
 //! Stateful background Actor manager for depth-1 subagents.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -62,6 +62,11 @@ pub struct SubagentSnapshot {
     pub last_output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Why the last turn ended when that is not simply "the agent finished":
+    /// `"completed"`, `"max_requests"`, or `"cancelled"`. Omitted for a plain
+    /// error, whose `last_error` already carries the cause.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,6 +97,7 @@ struct PendingNotification {
     thinking_effort: Option<String>,
     state: SubagentRunState,
     summary: String,
+    completion_reason: Option<&'static str>,
 }
 
 struct SubagentEntry {
@@ -108,6 +114,7 @@ struct SubagentEntry {
     recent_activity: VecDeque<String>,
     last_output: Option<String>,
     last_error: Option<String>,
+    completion_reason: Option<&'static str>,
     cmd_tx: mpsc::Sender<ActorCmd>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
@@ -141,6 +148,7 @@ impl SubagentEntry {
             recent_activity: self.recent_activity.iter().cloned().collect(),
             last_output: self.last_output.clone(),
             last_error: self.last_error.clone(),
+            completion_reason: self.completion_reason,
         }
     }
 
@@ -252,19 +260,26 @@ impl SubagentManager {
             let manager = Arc::clone(self);
             let actor_id = id.clone();
             let actor_cancel = cancel.clone();
-            let task = tokio::spawn(async move {
-                run_actor(
-                    manager,
-                    actor_id,
-                    model,
-                    tool_sink,
-                    system_prompt,
-                    max_requests,
-                    cmd_rx,
-                    actor_cancel,
-                )
-                .await;
-            });
+            // Spawn through the plugin's fiber so the actor is torn down with
+            // it: chorda aborts tracked tasks on fiber disposal, which is the
+            // only cleanup that can reach an actor whose Arc reference cycle
+            // would otherwise keep the manager alive.
+            let task = self
+                .ctx
+                .spawn(async move {
+                    run_actor(
+                        manager,
+                        actor_id,
+                        model,
+                        tool_sink,
+                        system_prompt,
+                        max_requests,
+                        cmd_rx,
+                        actor_cancel,
+                    )
+                    .await;
+                })
+                .ok_or_else(|| anyhow::anyhow!("subagent plugin fiber is disposed"))?;
 
             let entry = SubagentEntry {
                 id: id.clone(),
@@ -280,6 +295,7 @@ impl SubagentManager {
                 recent_activity: VecDeque::new(),
                 last_output: None,
                 last_error: None,
+                completion_reason: None,
                 cmd_tx,
                 cancel,
                 task,
@@ -344,6 +360,10 @@ impl SubagentManager {
             entry.state = SubagentRunState::Running;
             entry.detail = Some("resuming...".to_owned());
             entry.last_error = None;
+            // The previous answer belongs to the previous turn; a status read
+            // during the resumed turn must not report it as the new one.
+            entry.last_output = None;
+            entry.completion_reason = None;
             (entry.cmd_tx.clone(), entry.to_snapshot(), prev_error)
         };
 
@@ -370,15 +390,22 @@ impl SubagentManager {
     }
 
     /// Waits for the targeted (or all currently tracked) subagents to settle.
-    /// Returns immediately if ANY watched subagent enters `Error` (even in
-    /// `WaitMode::All`) so the main agent can react right away.
+    /// Returns immediately if any watched subagent *enters* `Error` (even in
+    /// `WaitMode::All`) so the main agent can react right away; an agent that
+    /// was already in `Error` when the call started does not, because one dead
+    /// sibling must not make waits on the live ones return instantly.
+    ///
+    /// The reason is `all_settled` / `settled` / `error_detected` / `timeout` /
+    /// `removed` — the last one when the target set shrank while waiting (e.g.
+    /// a concurrent `subagent_kill`) so the call returns instead of burning the
+    /// timeout on ids that no longer exist.
     pub async fn wait(
         &self,
         ids: Option<Vec<String>>,
         mode: WaitMode,
         timeout: Duration,
     ) -> anyhow::Result<WaitOutcome> {
-        let target_ids: Vec<String> = {
+        let explicit_ids: Option<Vec<String>> = {
             let guard = self.state.lock();
             let trimmed: Vec<String> = ids
                 .unwrap_or_default()
@@ -386,20 +413,16 @@ impl SubagentManager {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if !trimmed.is_empty() {
-                for id in &trimmed {
-                    anyhow::ensure!(
-                        guard.agents.contains_key(id),
-                        "unknown subagent id {id:?}"
-                    );
-                }
-                trimmed
-            } else {
-                guard.order.clone()
+            for id in &trimmed {
+                anyhow::ensure!(
+                    guard.agents.contains_key(id),
+                    "unknown subagent id {id:?}"
+                );
             }
+            (!trimmed.is_empty()).then_some(trimmed)
         };
 
-        if target_ids.is_empty() {
+        if explicit_ids.is_none() && self.state.lock().order.is_empty() {
             return Ok(WaitOutcome {
                 reason: "no_subagents",
                 timed_out: false,
@@ -408,16 +431,58 @@ impl SubagentManager {
             });
         }
 
+        // An error that predates this call is a state, not a failure of this
+        // wait: only the transition into `Error` while waiting is worth an
+        // early return, otherwise one dead sibling would abort every wait that
+        // covers it and the caller could never block on the live ones.
+        let preexisting_errors: HashSet<String> = {
+            let guard = self.state.lock();
+            guard
+                .agents
+                .iter()
+                .filter(|(_, entry)| entry.state == SubagentRunState::Error)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+
         let mut rx = self.changed_tx.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut waited = false;
 
         loop {
-            if let Some(outcome) = self.evaluate_wait(&target_ids, mode) {
-                self.acknowledge_notifications(&target_ids);
+            // Re-resolve the target set every iteration: killing an agent must
+            // not leave the wait spinning on an id that no longer exists.
+            let target_ids: Vec<String> = match &explicit_ids {
+                Some(ids) => ids.clone(),
+                None => self.state.lock().order.clone(),
+            };
+
+            let survivors: Vec<String> = {
+                let guard = self.state.lock();
+                target_ids
+                    .iter()
+                    .filter(|id| guard.agents.contains_key(id.as_str()))
+                    .cloned()
+                    .collect()
+            };
+
+            if survivors.len() != target_ids.len() || survivors.is_empty() {
+                self.acknowledge_notifications(&survivors);
+                return Ok(WaitOutcome {
+                    reason: if waited { "removed" } else { "no_subagents" },
+                    timed_out: false,
+                    has_error: false,
+                    agents: self.snapshots_for(&survivors),
+                });
+            }
+
+            if let Some(outcome) = self.evaluate_wait(&survivors, mode, &preexisting_errors) {
+                self.acknowledge_notifications(&survivors);
                 return Ok(outcome);
             }
 
             let wait_res = tokio::time::timeout_at(deadline, rx.changed()).await;
+            waited = true;
             match wait_res {
                 Ok(Ok(())) => continue,
                 Ok(Err(_)) | Err(_) => {
@@ -512,9 +577,16 @@ impl SubagentManager {
             .collect()
     }
 
-    fn evaluate_wait(&self, target_ids: &[String], mode: WaitMode) -> Option<WaitOutcome> {
+    fn evaluate_wait(
+        &self,
+        target_ids: &[String],
+        mode: WaitMode,
+        preexisting_errors: &HashSet<String>,
+    ) -> Option<WaitOutcome> {
         let snapshots = self.snapshots_for(target_ids);
-        let has_error = snapshots.iter().any(|s| s.state == SubagentRunState::Error);
+        let has_error = snapshots
+            .iter()
+            .any(|s| s.state == SubagentRunState::Error && !preexisting_errors.contains(&s.id));
         if has_error {
             return Some(WaitOutcome {
                 reason: "error_detected",
@@ -603,6 +675,17 @@ impl SubagentManager {
         output: Option<String>,
         error: Option<String>,
     ) {
+        self.finish_turn_with_reason(id, state, output, error, None);
+    }
+
+    fn finish_turn_with_reason(
+        &self,
+        id: &str,
+        state: SubagentRunState,
+        output: Option<String>,
+        error: Option<String>,
+        reason: Option<&'static str>,
+    ) {
         {
             let mut guard = self.state.lock();
             let Some(entry) = guard.agents.get_mut(id) else {
@@ -614,6 +697,11 @@ impl SubagentManager {
                 .saturating_add(entry.current_turn_tokens);
             entry.current_turn_tokens = 0;
             entry.state = state;
+            entry.completion_reason = reason.or(match state {
+                SubagentRunState::Idle | SubagentRunState::Completed => Some("completed"),
+                SubagentRunState::Cancelled => Some("cancelled"),
+                SubagentRunState::Error | SubagentRunState::Running => None,
+            });
             match state {
                 SubagentRunState::Error => {
                     let msg = error.unwrap_or_else(|| "subagent failed".to_owned());
@@ -627,6 +715,7 @@ impl SubagentManager {
                         thinking_effort: entry.thinking_effort.clone(),
                         state,
                         summary: msg,
+                        completion_reason: entry.completion_reason,
                     };
                     guard.pending_notifications.retain(|n| n.id != id);
                     guard.pending_notifications.push(note);
@@ -644,6 +733,7 @@ impl SubagentManager {
                         thinking_effort: entry.thinking_effort.clone(),
                         state: SubagentRunState::Idle,
                         summary: truncate_chars(&clipped, 2_000),
+                        completion_reason: entry.completion_reason,
                     };
                     guard.pending_notifications.retain(|n| n.id != id);
                     guard.pending_notifications.push(note);
@@ -841,24 +931,31 @@ async fn run_actor(
                 if let Some(err) = turn_error {
                     manager.finish_turn(&id, SubagentRunState::Error, None, Some(err));
                 } else if !completed_ok && final_text.trim().is_empty() {
-                    let msg = match max_requests {
-                        Some(limit) => format!(
-                            "subagent stopped without a final answer (max_requests={limit})"
+                    let (msg, reason) = match max_requests {
+                        Some(limit) => (
+                            format!(
+                                "subagent stopped without a final answer: the explicit max_requests={limit} budget was exhausted before it reported back"
+                            ),
+                            Some("max_requests"),
                         ),
-                        None => "subagent stopped without a final answer".to_owned(),
+                        None => (
+                            "subagent stopped without a final answer".to_owned(),
+                            Some("no_final_answer"),
+                        ),
                     };
-                    manager.finish_turn(&id, SubagentRunState::Error, None, Some(msg));
+                    manager.finish_turn_with_reason(
+                        &id,
+                        SubagentRunState::Error,
+                        None,
+                        Some(msg),
+                        reason,
+                    );
                 } else {
                     manager.finish_turn(&id, SubagentRunState::Idle, Some(final_text), None);
                 }
             }
             Err(error) => {
-                manager.finish_turn(
-                    &id,
-                    SubagentRunState::Error,
-                    None,
-                    Some(error.to_string()),
-                );
+                manager.finish_turn(&id, SubagentRunState::Error, None, Some(error.to_string()));
             }
         }
     }
@@ -897,9 +994,13 @@ fn format_notifications(notes: &[PendingNotification]) -> String {
             SubagentRunState::Error => "error",
             SubagentRunState::Cancelled => "cancelled",
         };
+        let reason = note
+            .completion_reason
+            .map(|reason| format!(" reason=\"{reason}\""))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "  <subagent id=\"{}\" name=\"{}\" model=\"{}\" state=\"{}\">\n{}\n  </subagent>\n",
-            note.id, note.name, model_label, state_str, note.summary
+            "  <subagent id=\"{}\" name=\"{}\" model=\"{}\" state=\"{}\"{}>\n{}\n  </subagent>\n",
+            note.id, note.name, model_label, state_str, reason, note.summary
         ));
     }
     out.push_str("</subagent_notifications>");
