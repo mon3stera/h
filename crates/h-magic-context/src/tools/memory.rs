@@ -374,6 +374,7 @@ impl Presenter for CtxMemoryPresenter {
             "CtxMemory",
             memory_target(call),
             "Failed to save memory",
+            |output| saved_memory_details(call, output),
         )
     }
 }
@@ -396,6 +397,7 @@ impl Presenter for CtxSearchPresenter {
             "CtxSearch",
             search_target(call),
             "Failed to search memory",
+            search_details,
         )
     }
 }
@@ -418,6 +420,7 @@ impl Presenter for CtxDeletePresenter {
             "CtxDelete",
             id_target(call),
             "Failed to delete memory",
+            |_| Vec::new(),
         )
     }
 }
@@ -428,17 +431,78 @@ fn completed(
     name: &str,
     target: Option<String>,
     failure: &str,
+    details: impl FnOnce(&Value) -> Vec<DisplayBlock>,
 ) -> Presentation {
-    let (status, blocks) = match result.outcome() {
-        ToolCallOutcome::Success(_) => (ToolCallStatus::Succeeded, Vec::new()),
-        ToolCallOutcome::Failure { message } => (
+    match result.outcome() {
+        ToolCallOutcome::Success(output) => {
+            let mut view = presentation(call, name, target, ToolCallStatus::Succeeded, Vec::new());
+            view.detail_blocks = details(output);
+            view
+        }
+        ToolCallOutcome::Failure { message } => presentation(
+            call,
+            name,
+            target,
             ToolCallStatus::Failed {
                 message: message.clone(),
             },
             vec![DisplayBlock::Summary(failure.to_owned())],
         ),
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryDetails<'a> {
+    id: i64,
+    category: MemoryCategory,
+    summary: &'a str,
+}
+
+impl MemoryDetails<'_> {
+    fn into_block(self) -> DisplayBlock {
+        DisplayBlock::Summary(format!(
+            "#{} [{}] {}",
+            self.id,
+            self.category.as_str(),
+            self.summary,
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchDetails<'a> {
+    #[serde(borrow)]
+    results: Vec<MemoryDetails<'a>>,
+}
+
+fn search_details(output: &Value) -> Vec<DisplayBlock> {
+    let Ok(search) = SearchDetails::deserialize(output) else {
+        return Vec::new();
     };
-    presentation(call, name, target, status, blocks)
+    if search.results.is_empty() {
+        return vec![DisplayBlock::Summary("No memories found".to_owned())];
+    }
+    search
+        .results
+        .into_iter()
+        .map(MemoryDetails::into_block)
+        .collect()
+}
+
+fn saved_memory_details(call: &ToolCall, output: &Value) -> Vec<DisplayBlock> {
+    let Ok(memory) = MemoryDetails::deserialize(output) else {
+        return Vec::new();
+    };
+    let mut blocks = vec![memory.into_block()];
+    // The successful response contains the stored metadata, but does not echo
+    // the body. Use the same trimmed argument that is persisted by the tool.
+    if let Some(content) = call.arguments().get("content").and_then(Value::as_str) {
+        blocks.push(DisplayBlock::TextOutput {
+            content: content.trim().to_owned(),
+            truncated_lines: 0,
+        });
+    }
+    blocks
 }
 
 fn presentation(

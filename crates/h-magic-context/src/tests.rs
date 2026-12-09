@@ -450,6 +450,131 @@ async fn ctx_memory_search_and_delete_tools_work_end_to_end() {
 }
 
 #[tokio::test]
+async fn memory_presenters_show_search_hits_and_saved_content_only_in_verbose_details() {
+    use h_core::tool::{DisplayBlock, ToolCall, ToolCallOutcome, ToolCallStatus, ToolRegistry};
+    use serde_json::json;
+
+    use crate::tools::{CtxMemoryPresenter, CtxMemoryTool, CtxSearchPresenter, CtxSearchTool};
+
+    let db = Db::open_in_memory().unwrap();
+    let recall = RecallEngine::new(db.clone(), MemoryConfig::default()).unwrap();
+    let mut registry = ToolRegistry::new();
+    registry.register_with_presenter(
+        CtxMemoryTool::new(recall.clone(), "/repo/demo"),
+        CtxMemoryPresenter,
+    );
+    registry.register_with_presenter(CtxSearchTool::new(recall, "/repo/demo"), CtxSearchPresenter);
+
+    let mut id = None;
+    for (method, category, summary, body) in [
+        (
+            "write",
+            "ARCHITECTURE",
+            " Original   summary ",
+            "Original body",
+        ),
+        (
+            "update",
+            "CONSTRAINTS",
+            " Updated   summary ",
+            "Updated body\nSecond line",
+        ),
+    ] {
+        let mut args = json!({
+            "method": method,
+            "category": category,
+            "summary": summary,
+            "content": format!("\n {body} \n"),
+        });
+        if let Some(id) = id {
+            args["id"] = json!(id);
+        }
+        let call = ToolCall::new(method, "ctx_memory", args);
+        let result = registry.call(&call).await;
+        let ToolCallOutcome::Success(output) = result.outcome() else {
+            panic!("expected a successful memory {method}");
+        };
+        let saved_id = output["id"].as_i64().unwrap();
+        let stored = db.get_memory(saved_id).unwrap().unwrap();
+        assert_eq!(stored.content, body);
+        assert!(output.get("content").is_none());
+        let header = format!("#{saved_id} [{category}] {}", stored.summary);
+        let presentation = registry.present_completed(&call, &result);
+        assert!(matches!(presentation.status, ToolCallStatus::Succeeded));
+        assert!(presentation.blocks.is_empty());
+        assert!(matches!(
+            &presentation.detail_blocks[..],
+            [DisplayBlock::Summary(summary), DisplayBlock::TextOutput { content, truncated_lines: 0 }]
+                if summary == &header && content == body
+        ));
+        id = Some(saved_id);
+    }
+
+    db.insert_memory(
+        &NewMemory {
+            category: MemoryCategory::Preferences,
+            scope_path: "/repo/demo".to_owned(),
+            summary: "Another memory".to_owned(),
+            content: "A body not shown in search details".to_owned(),
+            importance: 5.0,
+        },
+        None,
+    )
+    .unwrap();
+
+    let call = ToolCall::new("search", "ctx_search", json!({}));
+    let result = registry.call(&call).await;
+    let ToolCallOutcome::Success(output) = result.outcome() else {
+        panic!("expected a successful search");
+    };
+    let presentation = registry.present_completed(&call, &result);
+    assert!(presentation.blocks.is_empty());
+    let hits = output["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(presentation.detail_blocks.len(), hits.len());
+    for (block, hit) in presentation.detail_blocks.iter().zip(hits) {
+        let expected = format!(
+            "#{} [{}] {}",
+            hit["id"].as_i64().unwrap(),
+            hit["category"].as_str().unwrap(),
+            hit["summary"].as_str().unwrap(),
+        );
+        assert!(matches!(block, DisplayBlock::Summary(summary) if summary == &expected));
+    }
+
+    let call = ToolCall::new("empty", "ctx_search", json!({ "id": -1 }));
+    let result = registry.call(&call).await;
+    let presentation = registry.present_completed(&call, &result);
+    assert!(presentation.blocks.is_empty());
+    assert!(matches!(
+        &presentation.detail_blocks[..],
+        [DisplayBlock::Summary(summary)] if summary == "No memories found"
+    ));
+}
+
+#[test]
+fn failed_memory_update_does_not_show_unwritten_content() {
+    use h_core::tool::{DisplayBlock, Presenter, ToolCall, ToolCallResult, ToolCallStatus};
+    use serde_json::json;
+
+    use crate::tools::CtxMemoryPresenter;
+
+    let call = ToolCall::new(
+        "update",
+        "ctx_memory",
+        json!({ "method": "update", "id": -1, "content": "Unwritten body" }),
+    );
+    let result = ToolCallResult::failure(call.id().clone(), "memory #-1 does not exist");
+    let presentation = CtxMemoryPresenter.completed(&call, &result);
+    assert!(matches!(presentation.status, ToolCallStatus::Failed { .. }));
+    assert!(presentation.detail_blocks.is_empty());
+    assert!(matches!(
+        &presentation.blocks[..],
+        [DisplayBlock::Summary(summary)] if summary == "Failed to save memory"
+    ));
+}
+
+#[tokio::test]
 async fn plugin_registers_tools_and_injects_policy_and_project_memories() {
     use chorda::Kernel;
     use h_core::{plugin::PromptSink, tool::ToolSink};
