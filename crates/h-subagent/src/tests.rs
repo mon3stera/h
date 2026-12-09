@@ -260,6 +260,8 @@ async fn spawn_enforces_tool_denylist_runs_subagent_and_supports_followup_and_ki
 
     let manager = Arc::clone(&fiber.ctx().get::<SubagentManagerService>().unwrap().0);
 
+    manager.bind_session("test-session".to_owned());
+
     // Denylist blocks `ask` and `subagent_*`.
     let denied_err = manager
         .spawn(SpawnSpec {
@@ -320,10 +322,12 @@ async fn spawn_enforces_tool_denylist_runs_subagent_and_supports_followup_and_ki
         .await
         .ok()
         .flatten();
-    if let Some(AgentCommand::SystemWakeup(text)) = wakeup {
-        assert!(text.contains("Reviewer"));
-        assert!(text.contains("aux-fast · low"));
-    }
+    let Some(AgentCommand::SystemWakeup { session_id, text }) = wakeup else {
+        panic!("expected a background wakeup");
+    };
+    assert_eq!(session_id, "test-session");
+    assert!(text.contains("Reviewer"));
+    assert!(text.contains("aux-fast · low"));
 
     // Follow-up via subagent_send reuses preserved context.
     manager

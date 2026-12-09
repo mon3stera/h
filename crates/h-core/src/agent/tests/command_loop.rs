@@ -290,3 +290,43 @@ async fn effort_command_updates_provider_and_broadcasts_startup() {
         AgentViewEvent::CommandFinished(Command::Effort(ReasoningEffort::Xhigh))
     ));
 }
+
+#[tokio::test]
+async fn fork_drops_wakeups_queued_for_the_parent() {
+    let archive = TempArchive::new();
+    let mut agent = Agent::new(SignalProvider::new(
+        [vec![completed(CompletedReason::Final)]],
+        text_bytes,
+    ));
+    agent.with_archive_dir(&archive.path);
+    agent.append_prompt("parent question".into());
+    let parent_id = agent.session_id();
+    let mut events = agent.subscribe_view();
+    let (commands, receiver) = tokio::sync::mpsc::channel(3);
+    commands
+        .send(AgentCommand::Run(Command::Fork))
+        .await
+        .unwrap();
+    commands
+        .send(AgentCommand::SystemWakeup {
+            session_id: parent_id,
+            text: "late subagent result".into(),
+        })
+        .await
+        .unwrap();
+    commands
+        .send(AgentCommand::Prompt("child question".into()))
+        .await
+        .unwrap();
+
+    let drive = async move {
+        assert!(receive_turn_finished(&mut events).await);
+        drop(commands);
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(agent.run(receiver), drive);
+    })
+    .await
+    .unwrap();
+    assert_eq!(agent.prompts(), ["parent question", "child question"]);
+}

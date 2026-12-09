@@ -41,6 +41,9 @@ impl App {
                 self.command_menu.reset();
                 self.transcript.pin();
             }
+            AgentViewEvent::SessionForked { .. } => {
+                self.transcript.pin();
+            }
             AgentViewEvent::CommandFinished(command) if self.pending_command == Some(*command) => {
                 self.pending_command = None;
             }

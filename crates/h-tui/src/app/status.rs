@@ -113,6 +113,7 @@ impl App {
                 Command::Compact => "compacting...",
                 Command::Dream => "dreaming...",
                 Command::Effort(_) => "updating thinking effort...",
+                Command::Fork => "forking session...",
             },
         );
 

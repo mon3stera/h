@@ -132,10 +132,10 @@ impl Plugin for SubagentPlugin {
         });
 
         let bound_mgr = Arc::clone(&manager);
-        ctx.on::<AgentSessionBound, _, _>(move |_| {
+        ctx.on::<AgentSessionBound, _, _>(move |event| {
             let mgr = Arc::clone(&bound_mgr);
             async move {
-                mgr.clear_all();
+                mgr.bind_session(event.0.session_id);
             }
         });
 

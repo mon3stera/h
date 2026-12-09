@@ -12,8 +12,8 @@ use crate::{
     event::AgentViewEvent,
     model::Model,
     pipeline::{
-        AgentPluginCommand, AgentSessionBound, CompactOutcome, PluginCommandInput,
-        SessionBoundEvent,
+        AgentPluginCommand, AgentSessionBound, AgentSessionClosed, CompactOutcome,
+        ContextProjectorService, PluginCommandInput, SessionBoundEvent, SessionClosedEvent,
     },
     tool::{ToolCall, ToolCallResult},
 };
@@ -69,6 +69,7 @@ where
 
         let result = match command {
             Command::Clear => self.start_session().await,
+            Command::Fork => self.fork_session().await,
             Command::Compact => match self.compact_context().await? {
                 CompactOutcome::Applied { notice, .. } => {
                     self.refresh_token_count(None);
@@ -168,6 +169,73 @@ where
         self.refresh_token_count(None);
         self.broadcast_context_breakdown();
 
+        Ok(())
+    }
+
+    /// Persists and switches to a branch of the current settled conversation.
+    /// The provider and tool registry stay in place, preserving expanded tools.
+    async fn fork_session(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.archive_enabled, "forking requires session archiving");
+        anyhow::ensure!(
+            self.context.has_exchange(),
+            "there is no conversation to fork yet"
+        );
+        // The command loop runs this only between turns. Never clone an open
+        // response into a durable branch, even if a caller bypasses the loop.
+        anyhow::ensure!(
+            self.context.buf().is_empty(),
+            "wait for the turn to finish before forking"
+        );
+
+        let parent_id = self.context.id();
+        let fork = self.context.fork();
+        let session_id = fork.id();
+        self.archive().await?;
+        if let Some(projector) = self
+            .ctx
+            .as_ref()
+            .and_then(|ctx| ctx.get::<ContextProjectorService>())
+        {
+            projector
+                .0
+                .fork_session(&parent_id, &session_id, fork.histories())?;
+        }
+        fork.archive_in(&self.archive_dir).await?;
+
+        self.context = fork;
+        self.clear_authoritative();
+        self.turn = NextTurn::Continue;
+
+        if let Some(ctx) = &self.ctx {
+            if let Err(error) = ctx
+                .events()
+                .parallel(&AgentSessionClosed(SessionClosedEvent {
+                    session_id: parent_id.clone(),
+                }))
+                .await
+            {
+                tracing::warn!(event = "session.fork.close_observer_failed", error = %error);
+            }
+            // Await observers so the next turn cannot race the old organizer,
+            // subagents, or the new session's initial binding.
+            if let Err(error) = ctx
+                .events()
+                .parallel(&AgentSessionBound(SessionBoundEvent {
+                    session_id: session_id.clone(),
+                    resumed: true,
+                }))
+                .await
+            {
+                tracing::warn!(event = "session.fork.bind_observer_failed", error = %error);
+            }
+        }
+
+        self.view_bus.broadcast(AgentViewEvent::SessionForked {
+            parent_id,
+            session_id,
+        });
+        self.refresh_token_count(None);
+        self.broadcast_context_breakdown();
         Ok(())
     }
 

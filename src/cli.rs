@@ -99,7 +99,11 @@ async fn collect_resume_entries(
         .into_iter()
         .map(|session| ResumeEntry {
             id: session.id,
-            title: session.title,
+            title: if session.forked_from.is_some() {
+                format!("[fork] {}", session.title)
+            } else {
+                session.title
+            },
             // A clock that jumped backwards should read as brand new, not fail.
             duration: (now - session.last_modified).to_std().unwrap_or_default(),
         })
@@ -349,6 +353,7 @@ mod tests {
             id: id.to_owned(),
             last_modified: Utc::now(),
             title: title.to_owned(),
+            forked_from: None,
             identity,
         }
     }

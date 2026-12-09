@@ -24,7 +24,7 @@ may still change.
 - Session archives and interactive resume support.
 - Automatic context compaction and lightweight summaries for older tool output.
 - Preservation of provider-native reasoning and tool-call history.
-- Slash commands with prefix completion: `/clear` and `/compact`.
+- Slash commands with prefix completion, including `/clear`, `/compact`, and `/fork`.
 - Local Skill discovery compatible with h, Codex, Claude Code, and the common
   `.agents/skills` layout.
 - Persistent user and project memory with bounded startup indexes and on-demand
@@ -213,6 +213,11 @@ Inside the TUI:
 - `Esc` cancels the active turn.
 - `Ctrl+C` exits the application.
 - `/clear` archives the current context and starts a new session.
+- `/fork` saves the current session and continues in a new branch with the
+  same conversation and compaction state. The parent ID is printed so you can
+  return with `h --resume <PARENT_ID>`; branches are marked `[fork]` in the
+  resume picker. Usage counters start fresh, and running subagents are not
+  carried over. Forking a conversation does not fork the Git worktree.
 - `/compact` manually compacts the current context into a structured Compartment.
 - `/dream` runs Dreamer verification and fact promotion for the current session.
 

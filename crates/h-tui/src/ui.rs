@@ -29,6 +29,7 @@ impl TryFrom<AgentViewEvent> for RenderUnit {
             | AgentViewEvent::ContextBreakdown(_)
             | AgentViewEvent::SessionUsage { .. }
             | AgentViewEvent::SessionStarted
+            | AgentViewEvent::SessionForked { .. }
             | AgentViewEvent::CommandFinished(_)
             | AgentViewEvent::TurnFinished { .. }
             | AgentViewEvent::Subagents(_) => {
@@ -206,6 +207,14 @@ impl ViewState {
         self.changed();
     }
 
+    fn reset_session_status(&mut self) {
+        self.session_input_tokens = 0;
+        self.session_output_tokens = 0;
+        self.session_cached_tokens = 0;
+        self.session_cache_write_tokens = 0;
+        self.subagents.clear();
+    }
+
     fn changed(&mut self) {
         self.revision += 1;
     }
@@ -262,12 +271,15 @@ pub fn reduce_view_event(state: &mut ViewState, event: AgentViewEvent) -> anyhow
             state.context_tokens = None;
             state.context_breakdown = None;
             state.turn_tokens = None;
-            state.session_input_tokens = 0;
-            state.session_output_tokens = 0;
-            state.session_cached_tokens = 0;
-            state.session_cache_write_tokens = 0;
-            state.subagents.clear();
+            state.reset_session_status();
             state.changed();
+            Ok(())
+        }
+        AgentViewEvent::SessionForked { parent_id, session_id } => {
+            state.turn_tokens = None;
+            state.reset_session_status();
+            state.push_unit(RenderUnit::Notice(format!("Forked session: {session_id}")));
+            state.push_unit(RenderUnit::Notice(format!("Parent: h --resume {parent_id}")));
             Ok(())
         }
         AgentViewEvent::Subagents(subagents) => {

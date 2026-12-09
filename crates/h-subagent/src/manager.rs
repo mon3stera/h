@@ -167,6 +167,7 @@ impl SubagentEntry {
 
 #[derive(Default)]
 struct ManagerState {
+    session_id: Option<String>,
     next_id: u64,
     order: Vec<String>,
     agents: HashMap<String, SubagentEntry>,
@@ -538,7 +539,12 @@ impl SubagentManager {
         Ok(killed)
     }
 
-    /// Cancels and clears every subagent (called on `/clear` and session exit).
+    pub(crate) fn bind_session(&self, session_id: String) {
+        self.clear_all();
+        self.state.lock().session_id = Some(session_id);
+    }
+
+    /// Cancels and clears every subagent on a session transition or exit.
     pub fn clear_all(&self) {
         let _ = self.kill("all");
     }
@@ -771,16 +777,19 @@ impl SubagentManager {
         let Some(sender) = self.ctx.get::<LoopCommandSender>() else {
             return;
         };
-        let notes = self.drain_notifications();
+        let (session_id, notes) = {
+            let mut state = self.state.lock();
+            let Some(session_id) = state.session_id.clone() else {
+                return;
+            };
+            (session_id, std::mem::take(&mut state.pending_notifications))
+        };
         if notes.is_empty() {
             return;
         }
-        let block = format_notifications(&notes);
-        if let Err(error) = sender.try_send(AgentCommand::SystemWakeup(block)) {
-            tracing::warn!(
-                event = "subagent.wakeup.failed",
-                error = error.to_string(),
-            );
+        let text = format_notifications(&notes);
+        if let Err(error) = sender.try_send(AgentCommand::SystemWakeup { session_id, text }) {
+            tracing::warn!(event = "subagent.wakeup.failed", error = error.to_string(),);
             // Put undelivered notifications back so they are not lost and can
             // still be injected before the next request or wakeup.
             self.restore_notifications(notes);

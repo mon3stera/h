@@ -166,6 +166,7 @@ mod tests {
                 "  /compact  compact this session",
                 "  /dream    verify and promote session facts",
                 "  /effort   change thinking effort",
+                "  /fork     branch this conversation",
             ]
         );
     }

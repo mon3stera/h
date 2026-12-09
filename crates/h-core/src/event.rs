@@ -12,7 +12,12 @@ pub enum AgentCommand {
     Prompt(UserInput),
     /// Background plugin notification (e.g. subagent completion or failure)
     /// that wakes an idle agent without echoing a user prompt in the UI.
-    SystemWakeup(String),
+    /// Bound to its originating session so queued notifications do not cross
+    /// session switches.
+    SystemWakeup {
+        session_id: String,
+        text: String,
+    },
     Run(Command),
     Cancel,
     /// Replays the whole conversation onto the view bus, so a frontend that
@@ -100,6 +105,12 @@ pub enum AgentViewEvent {
     },
     /// The previous context was archived and replaced by a fresh session.
     SessionStarted,
+    /// Switched to a new branch that inherits the transcript, but not the
+    /// parent's usage counters or running background tasks.
+    SessionForked {
+        parent_id: String,
+        session_id: String,
+    },
     /// A slash command finished, whether successfully or with an error already
     /// reported through [`Self::Err`].
     CommandFinished(Command),

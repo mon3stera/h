@@ -71,6 +71,7 @@ fn compaction(id: &str) -> Compaction {
 fn context_with_prompt(id: &str, prompt: &str) -> Context {
     Context {
         id: id.to_owned(),
+        forked_from: None,
         buf: String::new(),
         histories: vec![Message::User(prompt.into())],
         token_count: None,

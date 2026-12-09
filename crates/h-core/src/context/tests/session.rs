@@ -56,6 +56,7 @@ fn finalizing_twice_does_not_repeat_the_message() {
 fn prompts_are_reported_in_the_order_they_were_asked() {
     let context = Context {
         id: "session-1".to_owned(),
+        forked_from: None,
         buf: String::new(),
         histories: vec![
             Message::System("workspace info".to_owned()),
@@ -81,6 +82,7 @@ fn prompts_are_reported_in_the_order_they_were_asked() {
 fn a_context_holding_only_system_messages_has_no_exchange() {
     let context = Context {
         id: "session-1".to_owned(),
+        forked_from: None,
         buf: String::new(),
         histories: vec![
             Message::System("global prompts".to_owned()),
@@ -125,6 +127,7 @@ fn one_user_message_is_enough_of_an_exchange_to_keep() {
 fn starting_a_session_keeps_only_system_messages() {
     let mut context = Context {
         id: "old-session".to_owned(),
+        forked_from: None,
         buf: "partial response".to_owned(),
         histories: vec![
             Message::System("global prompts".to_owned()),

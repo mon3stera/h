@@ -646,6 +646,23 @@ impl ContextProjector for SessionRuntime {
         }
     }
 
+    fn fork_session(
+        &self,
+        source_id: &str,
+        fork_id: &str,
+        canonical: &[Message],
+    ) -> anyhow::Result<()> {
+        let mut state = self.inner.lock();
+        if state.session_id != source_id {
+            self.bind_session_locked(&mut state, source_id)?;
+        }
+        // Pick up any messages appended since the last context projection.
+        self.sync_canonical_locked(&mut state, canonical);
+        let paragraph_count = state.canonical_to_seq.iter().flatten().count();
+        self.db
+            .fork_session(source_id, fork_id, &self.scope_path, paragraph_count)
+    }
+
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }

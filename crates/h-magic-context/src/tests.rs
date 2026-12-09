@@ -1181,6 +1181,50 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
         [Message::User(input)] if input.text().starts_with("<compartment_checkpoint seq=\"2\"")
     ));
 
+    // A fork snapshots the projection without copying the parent's Dreamer
+    // queue. The child can be loaded by a fresh projector on resume.
+    runtime
+        .fork_session("sess-c", "sess-fork", &canonical)
+        .unwrap();
+    assert!(!db.list_pending_facts("sess-c").unwrap().is_empty());
+    assert!(!db.list_pending_stale_signals("sess-c").unwrap().is_empty());
+    assert!(db.list_pending_facts("sess-fork").unwrap().is_empty());
+    assert!(
+        db.list_pending_stale_signals("sess-fork")
+            .unwrap()
+            .is_empty()
+    );
+    let inherited = db.load_compartments("sess-fork", true).unwrap();
+    assert_eq!(inherited.len(), 2);
+    for (copy, source) in inherited.iter().zip(all_comps) {
+        assert_ne!(copy.id, source.id);
+        assert_eq!(
+            (copy.seq, copy.archived, &copy.xml),
+            (source.seq, source.archived, &source.xml)
+        );
+    }
+
+    let fork_runtime = SessionRuntime::new(
+        db.clone(),
+        recall.clone(),
+        runtime.config().clone(),
+        "/repo/a",
+    )
+    .unwrap();
+    let fork_projection = fork_runtime.project("sess-fork", &canonical, None);
+    assert_eq!(
+        format!("{fork_projection:?}"),
+        format!("{:?}", projection.messages)
+    );
+    assert!(fork_runtime.reduced_set().contains(&1));
+    assert_eq!(fork_runtime.next_compartment_seq(), 3);
+    canonical.push(Message::User("child question".into()));
+    let child = fork_runtime.project("sess-fork", &canonical, None);
+    assert!(
+        matches!(child.last(), Some(Message::User(input)) if input.text() == "§6§ child question")
+    );
+    assert_eq!(db.load_paragraphs("sess-c").unwrap().len(), 5);
+
     kernel.dispose().await;
 }
 

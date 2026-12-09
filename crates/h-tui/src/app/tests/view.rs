@@ -205,3 +205,39 @@ fn context_sidebar_collapses_on_small_terminals_without_changing_the_preference(
     assert!(app.split_sidebar(Rect::new(0, 0, 100, 15)).1.is_none());
     assert!(app.split_sidebar(Rect::new(0, 0, 100, 16)).1.is_some());
 }
+
+#[tokio::test]
+async fn fork_preserves_transcript_and_resets_session_status() {
+    use h_core::{command::Command, event::AgentCommand};
+
+    let (mut app, mut terminal) = app_with_size(100, 20);
+    app.handle_agent_event(AgentViewEvent::Prompt("earlier question".into()));
+    app.state.session_input_tokens = 900;
+    app.state.session_cached_tokens = 800;
+    let (tx, mut rx) = mpsc::channel(1);
+
+    app.handle_paste("/fork");
+    app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &tx)
+        .await;
+    assert!(matches!(rx.try_recv(), Ok(AgentCommand::Run(Command::Fork))));
+    assert_eq!(app.pending_command, Some(Command::Fork));
+
+    app.handle_agent_event(AgentViewEvent::SessionForked {
+        parent_id: "parent-session".into(),
+        session_id: "child-session".into(),
+    });
+    app.handle_agent_event(AgentViewEvent::CommandFinished(Command::Fork));
+    let rows = drawn(&mut app, &mut terminal);
+    assert!(rows.iter().any(|row| row.contains("earlier question")));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Forked session: child-session"))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("h --resume parent-session"))
+    );
+    assert_eq!(app.state.session_input_tokens, 0);
+    assert_eq!(app.state.session_cached_tokens, 0);
+    assert_eq!(app.pending_command, None);
+}

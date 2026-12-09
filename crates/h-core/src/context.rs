@@ -62,6 +62,8 @@ impl SessionTotals {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Context {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<String>,
     buf: String,
     histories: Vec<Message>,
     /// The latest tokenized size of the provider-facing history.
@@ -135,6 +137,7 @@ impl Context {
     pub fn new() -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
+            forked_from: None,
             buf: String::new(),
             histories: Vec::new(),
             token_count: None,
@@ -368,6 +371,19 @@ impl Context {
         self.histories
             .iter()
             .any(|message| !matches!(message, Message::System(_)))
+    }
+
+    /// Copies the conversation into a new session. This only takes the core
+    /// snapshot: the caller handles persistence and any projector state.
+    /// Usage belongs to the session that incurred it, not to its descendants.
+    pub(crate) fn fork(&self) -> Self {
+        debug_assert!(self.buf.is_empty(), "fork at a settled turn boundary");
+        Self {
+            id: Uuid::new_v4().to_string(),
+            forked_from: Some(self.id()),
+            session_totals: SessionTotals::default(),
+            ..self.clone()
+        }
     }
 
     /// Keeps the session instructions while dropping the old conversation and

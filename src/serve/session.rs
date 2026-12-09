@@ -431,6 +431,16 @@ impl SessionManager {
             )
         })?;
 
+        // The server routes requests by the original session ID. Until it
+        // can rekey a live session, switching branches is terminal-only.
+        if command == h_core::command::Command::Fork {
+            return Err(RpcError::new(
+                protocol::INVALID_PARAMS,
+                "/fork is only available in the terminal UI",
+            )
+            .into());
+        }
+
         session
             .command_tx
             .send(AgentCommand::Run(command))

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/fork` in the TUI branches the current conversation, including Compartment
+  history, into a separately resumable session.
 - Optional context sidebar in the TUI (`Ctrl+G`) with estimated token counts
   and shares for the system prompt, memories, active compartments, and other
   parts of the model context.

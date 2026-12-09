@@ -9,6 +9,7 @@ pub enum Command {
     Compact,
     Dream,
     Effort(ReasoningEffort),
+    Fork,
 }
 
 /// An entry in the interactive slash-command completion menu.
@@ -25,7 +26,7 @@ pub struct CommandChoice {
     pub command: Option<Command>,
 }
 
-const TOP_LEVEL_CHOICES: [CommandChoice; 4] = [
+const TOP_LEVEL_CHOICES: [CommandChoice; 5] = [
     CommandChoice {
         text: "/clear",
         label: "/clear",
@@ -49,6 +50,12 @@ const TOP_LEVEL_CHOICES: [CommandChoice; 4] = [
         label: "/effort",
         description: "change thinking effort",
         command: None,
+    },
+    CommandChoice {
+        text: "/fork",
+        label: "/fork",
+        description: "branch this conversation",
+        command: Some(Command::Fork),
     },
 ];
 
@@ -103,6 +110,7 @@ impl Serialize for Command {
             Self::Clear => serializer.serialize_str("/clear"),
             Self::Compact => serializer.serialize_str("/compact"),
             Self::Dream => serializer.serialize_str("/dream"),
+            Self::Fork => serializer.serialize_str("/fork"),
             Self::Effort(effort) => {
                 serializer.serialize_str(&format!("/effort {}", effort.as_str()))
             }
@@ -117,6 +125,7 @@ impl Command {
             Self::Compact => "/compact",
             Self::Dream => "/dream",
             Self::Effort(_) => "/effort",
+            Self::Fork => "/fork",
         }
     }
 
@@ -166,6 +175,9 @@ impl Command {
         if name.eq_ignore_ascii_case("/dream") {
             return parts.next().is_none().then_some(Self::Dream);
         }
+        if name.eq_ignore_ascii_case("/fork") {
+            return parts.next().is_none().then_some(Self::Fork);
+        }
         if name.eq_ignore_ascii_case("/effort") {
             let level = parts.next()?;
             if parts.next().is_some() {
@@ -177,12 +189,14 @@ impl Command {
         None
     }
 
-    /// Returns a usage hint when `input` targets a known parameterized command
-    /// (such as `/effort`) with missing or invalid arguments.
+    /// Returns a usage hint for known commands with missing or invalid arguments.
     pub fn usage_hint(input: &str) -> Option<&'static str> {
         let name = input.split_whitespace().next()?;
         if name.eq_ignore_ascii_case("/effort") && Self::parse(input).is_none() {
             return Some("Usage: /effort <none|minimal|low|medium|high|xhigh|max>");
+        }
+        if name.eq_ignore_ascii_case("/fork") && Self::parse(input).is_none() {
+            return Some("Usage: /fork");
         }
         None
     }
@@ -211,7 +225,10 @@ mod tests {
             .into_iter()
             .map(|choice| choice.label)
             .collect();
-        assert_eq!(labels, ["/clear", "/compact", "/dream", "/effort"]);
+        assert_eq!(
+            labels,
+            ["/clear", "/compact", "/dream", "/effort", "/fork"]
+        );
     }
 
     #[test]
@@ -248,6 +265,9 @@ mod tests {
     #[test]
     fn parsing_requires_a_complete_command() {
         assert_eq!(Command::parse("/CLEAR"), Some(Command::Clear));
+        assert_eq!(Command::parse("/FORK"), Some(Command::Fork));
+        assert_eq!(Command::parse("/fork extra"), None);
+        assert_eq!(Command::usage_hint("/fork extra"), Some("Usage: /fork"));
         assert_eq!(Command::parse("/cl"), None);
         assert_eq!(
             Command::parse("/effort HIGH"),

@@ -112,6 +112,48 @@ impl Db {
         Ok(())
     }
 
+    /// Copies the persisted projection, including archived compartments used
+    /// for continuity. Candidate facts, stale signals and Dreamer state stay
+    /// with the source session; nothing here duplicates project memory.
+    pub(crate) fn fork_session(
+        &self,
+        source_id: &str,
+        fork_id: &str,
+        scope_path: &str,
+        paragraph_count: usize,
+    ) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO sessions (session_id, scope_path, last_turn_at, state)
+             VALUES (?1, ?2, ?3, 'idle')",
+            params![fork_id, scope_path, now],
+        )?;
+        let copied = tx.execute(
+            "INSERT INTO paragraphs
+                 (session_id, seq, role, call_id, tool_name, content, reduced, created_at)
+             SELECT ?2, seq, role, call_id, tool_name, content, reduced, created_at
+             FROM paragraphs WHERE session_id = ?1",
+            params![source_id, fork_id],
+        )?;
+        anyhow::ensure!(
+            copied == paragraph_count,
+            "cannot fork: saved paragraphs do not match the current conversation"
+        );
+        tx.execute(
+            "INSERT INTO compartments
+                 (session_id, seq, title, episode_type, xml, start_paragraph,
+                  end_paragraph, tokens, archived, tier, created_at)
+             SELECT ?2, seq, title, episode_type, xml, start_paragraph,
+                    end_paragraph, tokens, archived, tier, created_at
+             FROM compartments WHERE session_id = ?1",
+            params![source_id, fork_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn insert_paragraph(
         &self,
         session_id: &str,

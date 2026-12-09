@@ -57,7 +57,7 @@ chorda::pipelines! {
 
 chorda::events! {
     /// Fired when the agent binds to a session (on initial startup, `/clear`,
-    /// or `--resume`).
+    /// `/fork`, or `--resume`).
     pub AgentSessionBound: SessionBoundEvent => () = "h/agent/session-bound";
 
     /// Fired when a user turn begins.
@@ -185,6 +185,18 @@ pub trait ContextProjector: Send + Sync + 'static {
         streaming_buf: Option<&str>,
     ) -> ContextProjection {
         ContextProjection::from(self.project(session_id, canonical, streaming_buf))
+    }
+
+    /// Persists any session-local projection state needed to resume the fork.
+    /// Called before the fork is published or bound. Stateless projectors
+    /// need no copy; the source session must remain usable on failure.
+    fn fork_session(
+        &self,
+        _source_id: &str,
+        _fork_id: &str,
+        _canonical: &[Message],
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// Monotonic counter incremented whenever the projection shape changes

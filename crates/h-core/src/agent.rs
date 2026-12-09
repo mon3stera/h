@@ -364,7 +364,12 @@ where
                     self.run_prompt_turn(prompt, &mut commands, &mut queued, &mut accepting)
                         .await;
                 }
-                AgentCommand::SystemWakeup(text) => {
+                AgentCommand::SystemWakeup { session_id, text } => {
+                    // A wakeup queued just before a switch belongs to the old
+                    // session and must not enter the new branch's history.
+                    if session_id != self.context.id() {
+                        continue;
+                    }
                     self.run_prompt_turn(
                         UserInput::from(text),
                         &mut commands,

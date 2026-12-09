@@ -506,10 +506,10 @@ fn build(
                     Vec::new(),
                 ),
                 RenderUnit::Notice(message) => (
-                    vec![Line::from(Span::styled(
-                        format!("! {message}"),
-                        Style::default().fg(Color::Yellow),
-                    ))],
+                    text::wrap(
+                        &[Span::styled(format!("! {message}"), Style::default().fg(Color::Yellow))],
+                        width,
+                    ),
                     Vec::new(),
                 ),
                 // Still marks where a response begins, but draws as nothing.
