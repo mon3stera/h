@@ -99,10 +99,7 @@ impl BashPresenter {
     }
 
     fn terminal_block(output: &str) -> Option<DisplayBlock> {
-        let output = strip_ansi_escapes::strip(output.as_bytes());
-        let output = String::from_utf8_lossy(&output)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
+        let output = super::terminal::plain_text(output.as_bytes());
         let output = output.trim_end_matches('\n');
 
         if output.is_empty() {

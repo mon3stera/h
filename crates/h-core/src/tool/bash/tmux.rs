@@ -22,7 +22,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{BashToolArgs, BashToolOutput, RollingOutput, STREAM_WINDOW_LINES};
+use super::{
+    BashToolArgs, BashToolOutput, STREAM_WINDOW_LINES,
+    terminal::{TerminalOutput, plain_text},
+};
 use crate::tool::ToolProgressReporter;
 
 const TMUX_HISTORY_LIMIT: &str = "100000";
@@ -305,7 +308,7 @@ impl TmuxBashTool {
         Ok(())
     }
 
-    async fn read_new(session: &mut TmuxSession) -> anyhow::Result<String> {
+    async fn read_new(session: &mut TmuxSession) -> anyhow::Result<Vec<u8>> {
         let mut file = OpenOptions::new()
             .read(true)
             .open(&session.history_file)
@@ -317,8 +320,7 @@ impl TmuxBashTool {
         file.read_to_end(&mut content).await?;
         session.offset = session.offset.saturating_add(content.len() as u64);
 
-        let content = strip_ansi_escapes::strip(content);
-        Ok(String::from_utf8_lossy(&content).into_owned())
+        Ok(content)
     }
 
     pub(super) async fn run_background(
@@ -413,7 +415,7 @@ impl TmuxBashTool {
             return Ok(BashToolOutput::NoBusyCommand);
         }
 
-        let output = Self::read_new(&mut session).await?;
+        let output = plain_text(&Self::read_new(&mut session).await?);
         Ok(BashToolOutput::Output { output, path: None })
     }
 
@@ -431,15 +433,15 @@ impl TmuxBashTool {
             return Ok(BashToolOutput::NoBusyCommand);
         }
 
-        let mut output = String::new();
-        let mut rolling = RollingOutput::new(STREAM_WINDOW_LINES);
+        // Preserve the original bytes until the preview has applied cursor
+        // movement and line erases. The pane log remains an unmodified stream.
+        let mut output = TerminalOutput::new(usize::MAX);
 
         while !self.command_done(&session).await? {
             let chunk = Self::read_new(&mut session).await?;
             if !chunk.is_empty() {
-                output.push_str(&chunk);
-                rolling.push_bytes(chunk.as_bytes());
-                if let Some(snapshot) = rolling.snapshot() {
+                output.push_bytes(&chunk);
+                if let Some(snapshot) = output.snapshot(STREAM_WINDOW_LINES) {
                     progress.report(snapshot);
                 }
             }
@@ -452,12 +454,18 @@ impl TmuxBashTool {
 
         let tail = Self::read_new(&mut session).await?;
         if !tail.is_empty() {
-            output.push_str(&tail);
+            output.push_bytes(&tail);
+            if let Some(snapshot) = output.snapshot(STREAM_WINDOW_LINES) {
+                progress.report(snapshot);
+            }
         }
 
         session.active = false;
         session.marker = None;
-        Ok(BashToolOutput::Output { output, path: None })
+        Ok(BashToolOutput::Output {
+            output: output.into_text(),
+            path: None,
+        })
     }
 
     pub(super) async fn terminate(&self, session_id: String) -> anyhow::Result<BashToolOutput> {

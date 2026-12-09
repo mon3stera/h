@@ -3,13 +3,13 @@
 
 mod presenter;
 mod pty;
+mod terminal;
 mod tmux;
 
 #[cfg(test)]
 mod tests;
 
 use std::{
-    collections::VecDeque,
     os::unix::process::ExitStatusExt,
     process::{ExitStatus, Stdio},
     time::{Duration, Instant},
@@ -21,10 +21,11 @@ use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command};
 
 pub use presenter::BashPresenter;
 use pty::PtyBashTool;
+use terminal::TerminalOutput;
 use tmux::TmuxBashTool;
 
 use super::{
-    ToolOutput, ToolProgress, ToolProgressReporter, TypedTool,
+    ToolOutput, ToolProgressReporter, TypedTool,
     output::{Limits, save, save_and_preview},
     presentation::{MAX_FIELD_CHARS, truncate_chars},
 };
@@ -35,98 +36,6 @@ pub(crate) const STREAM_WINDOW_LINES: usize = 8;
 /// Minimum interval between progress broadcasts so high-volume output does not
 /// saturate the UI event bus.
 const STREAM_EMIT_INTERVAL: Duration = Duration::from_millis(60);
-
-/// Rolling fixed-height line buffer for live command output.
-///
-/// Strips ANSI escape codes, treats bare `\r` as overwriting the active line
-/// (so progress bars stay tidy), and drops older lines past `max_lines`.
-pub(crate) struct RollingOutput {
-    lines: VecDeque<String>,
-    current: String,
-    omitted_lines: usize,
-    max_lines: usize,
-    pending_cr: bool,
-}
-
-impl RollingOutput {
-    pub(crate) fn new(max_lines: usize) -> Self {
-        Self {
-            lines: VecDeque::with_capacity(max_lines),
-            current: String::new(),
-            omitted_lines: 0,
-            max_lines: max_lines.max(1),
-            pending_cr: false,
-        }
-    }
-
-    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-
-        // `strip_ansi_escapes` drops bare `\r` as a C0 control byte, so split
-        // around `\r` first to preserve progress-bar line overwrites and CRLF.
-        for (index, segment) in bytes.split(|&byte| byte == b'\r').enumerate() {
-            if index > 0 {
-                self.pending_cr = true;
-            }
-            if segment.is_empty() {
-                continue;
-            }
-
-            let stripped = strip_ansi_escapes::strip(segment);
-            let text = String::from_utf8_lossy(&stripped);
-
-            for character in text.chars() {
-                if self.pending_cr {
-                    self.pending_cr = false;
-                    if character == '\n' {
-                        self.commit_line();
-                        continue;
-                    }
-                    self.current.clear();
-                }
-
-                match character {
-                    '\n' => self.commit_line(),
-                    other => self.current.push(other),
-                }
-            }
-        }
-    }
-
-    fn commit_line(&mut self) {
-        if self.lines.len() >= self.max_lines {
-            self.lines.pop_front();
-            self.omitted_lines += 1;
-        }
-        self.lines.push_back(std::mem::take(&mut self.current));
-    }
-
-    pub(crate) fn snapshot(&self) -> Option<ToolProgress> {
-        let mut visible: Vec<&str> = Vec::with_capacity(self.max_lines);
-        let mut omitted = self.omitted_lines;
-
-        if !self.current.is_empty() {
-            let keep = self.max_lines.saturating_sub(1);
-            let skip = self.lines.len().saturating_sub(keep);
-            omitted = omitted.saturating_add(skip);
-            visible.extend(self.lines.iter().skip(skip).map(String::as_str));
-            visible.push(&self.current);
-        } else {
-            visible.extend(self.lines.iter().map(String::as_str));
-        }
-
-        if visible.is_empty() {
-            return None;
-        }
-
-        Some(ToolProgress::Output {
-            content: visible.join("\n"),
-            omitted_lines: omitted,
-        })
-    }
-}
 
 enum BashBackend {
     Pty(PtyBashTool),
@@ -236,7 +145,7 @@ async fn capture_output(
 
     let read_all = async {
         let mut output = Vec::new();
-        let mut rolling = RollingOutput::new(STREAM_WINDOW_LINES);
+        let mut rolling = TerminalOutput::new(STREAM_WINDOW_LINES);
         let mut buf = [0_u8; 4096];
         let mut last_emit: Option<Instant> = None;
         let mut dirty = false;
@@ -247,7 +156,7 @@ async fn capture_output(
                 read = reader.read(&mut buf) => {
                     let count = read?;
                     if count == 0 {
-                        if dirty && let Some(snapshot) = rolling.snapshot() {
+                        if dirty && let Some(snapshot) = rolling.snapshot(STREAM_WINDOW_LINES) {
                             progress.report(snapshot);
                         }
                         break;
@@ -261,7 +170,7 @@ async fn capture_output(
                     let ready = last_emit
                         .is_none_or(|previous| now.duration_since(previous) >= STREAM_EMIT_INTERVAL);
                     if ready {
-                        if let Some(snapshot) = rolling.snapshot() {
+                        if let Some(snapshot) = rolling.snapshot(STREAM_WINDOW_LINES) {
                             progress.report(snapshot);
                             last_emit = Some(now);
                             dirty = false;
@@ -276,7 +185,7 @@ async fn capture_output(
                     }
                 }
                 _ = &mut flush_timer, if dirty => {
-                    if let Some(snapshot) = rolling.snapshot() {
+                    if let Some(snapshot) = rolling.snapshot(STREAM_WINDOW_LINES) {
                         progress.report(snapshot);
                     }
                     last_emit = Some(Instant::now());

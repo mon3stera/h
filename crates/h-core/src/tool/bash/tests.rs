@@ -6,6 +6,7 @@ use tokio::{fs, time::sleep};
 use uuid::Uuid;
 
 use super::tmux::TMUX_POLL_INTERVAL;
+use crate::tool::ToolProgress;
 use super::*;
 
 fn tmux_tool() -> Option<TmuxBashTool> {
@@ -444,13 +445,13 @@ async fn cancelling_a_tmux_wait_terminates_its_session() {
 
 #[test]
 fn rolling_output_keeps_only_the_fixed_tail_window_and_counts_omitted_lines() {
-    let mut rolling = RollingOutput::new(3);
-    assert!(rolling.snapshot().is_none());
+    let mut rolling = TerminalOutput::new(3);
+    assert!(rolling.snapshot(3).is_none());
 
     rolling.push_bytes(b"\x1b[32mline 1\x1b[0m\nline 2\nline 3\nline 4\nline 5\n");
 
     assert_eq!(
-        rolling.snapshot(),
+        rolling.snapshot(3),
         Some(ToolProgress::Output {
             content: "line 3\nline 4\nline 5".to_owned(),
             omitted_lines: 2,
@@ -460,16 +461,121 @@ fn rolling_output_keeps_only_the_fixed_tail_window_and_counts_omitted_lines() {
 
 #[test]
 fn rolling_output_handles_carriage_return_overwrites_and_split_crlf() {
-    let mut rolling = RollingOutput::new(4);
+    let mut rolling = TerminalOutput::new(4);
     rolling.push_bytes(b"step 1\r");
     rolling.push_bytes(b"\n10%\r50%\r100%");
 
     assert_eq!(
-        rolling.snapshot(),
+        rolling.snapshot(4),
         Some(ToolProgress::Output {
             content: "step 1\n100%".to_owned(),
             omitted_lines: 0,
         })
+    );
+}
+
+#[test]
+fn rolling_output_applies_split_cursor_moves_and_erases_to_redraw_multiple_lines() {
+    let mut rolling = TerminalOutput::new(4);
+    rolling.push_bytes(b"log\nlong first bar\nlong second bar\n\x1b[");
+    rolling.push_bytes(b"2A\x1b[2Kfirst\n\rsecond\x1b[");
+    rolling.push_bytes(b"K\n");
+
+    assert_eq!(
+        rolling.snapshot(4),
+        Some(ToolProgress::Output {
+            content: "log\nfirst\nsecond".to_owned(),
+            omitted_lines: 0,
+        })
+    );
+}
+
+#[test]
+fn rolling_output_handles_split_utf8_and_backspace_updates() {
+    let mut rolling = TerminalOutput::new(4);
+    let bytes = "进度: |\x08/".as_bytes();
+    for byte in bytes {
+        rolling.push_bytes(&[*byte]);
+    }
+
+    assert_eq!(
+        rolling.snapshot(4),
+        Some(ToolProgress::Output {
+            content: "进度: /".to_owned(),
+            omitted_lines: 0,
+        })
+    );
+}
+
+#[tokio::test]
+async fn tmux_wait_applies_progress_redraws_without_changing_the_pane_log() {
+    let Some(tool) = tmux_tool() else {
+        return;
+    };
+    let session_id = spawned(
+        tool.run_background(
+            None,
+            r"printf 'log\nstarting\rdone\033[K\n'".to_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    // Even if the process has finished before wait starts, the final read
+    // must go through the same renderer as the intermediate reads.
+    wait_until_done(&tool, &session_id).await;
+    let last_update = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let recorded = last_update.clone();
+    let reporter = ToolProgressReporter::new(move |update| {
+        *recorded.lock().unwrap() = Some(update);
+    });
+
+    assert_eq!(
+        output(tool.wait(session_id.clone(), &reporter).await.unwrap()),
+        "log\ndone\n",
+    );
+    assert_eq!(
+        *last_update.lock().unwrap(),
+        Some(ToolProgress::Output {
+            content: "log\ndone".to_owned(),
+            omitted_lines: 0,
+        }),
+    );
+
+    let BashToolOutput::FilePath { path } = tool.log_path(session_id).await else {
+        panic!("expected a log file path");
+    };
+    assert!(
+        fs::read_to_string(path)
+            .await
+            .unwrap()
+            .contains("starting\rdone\x1b[K")
+    );
+}
+
+#[tokio::test]
+async fn blocking_progress_replaces_redrawn_lines_but_preserves_raw_output() {
+    let last_update = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let recorded = last_update.clone();
+    let reporter = ToolProgressReporter::new(move |update| {
+        *recorded.lock().unwrap() = Some(update);
+    });
+
+    let command = r"printf 'log\nfirst pass\nsecond pass\n\033[2A\033[Jon top\nsecond\n'";
+    let result = run_blocking(command.to_owned(), false, &reporter)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        result,
+        BashToolOutput::RanBlocking { output, exit_code: Some(0), .. }
+            if output == "log\nfirst pass\nsecond pass\n\x1b[2A\x1b[Jon top\nsecond\n"
+    ));
+    assert_eq!(
+        *last_update.lock().unwrap(),
+        Some(ToolProgress::Output {
+            content: "log\non top\nsecond".to_owned(),
+            omitted_lines: 0,
+        }),
     );
 }
 

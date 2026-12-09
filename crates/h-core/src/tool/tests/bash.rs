@@ -88,7 +88,7 @@ fn bash_presenter_renders_combined_blocking_output() {
     let result = ToolCallResult::success(
         call.id.clone(),
         serde_json::to_value(BashToolOutput::RanBlocking {
-            output: "\u{1b}[32mok\u{1b}[0m\nwarning\n".to_owned(),
+            output: "building\r\u{1b}[32mok\u{1b}[0m\u{1b}[K\nwarning\n".to_owned(),
             exit_code: Some(0),
             signal: None,
         })
