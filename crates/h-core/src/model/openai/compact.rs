@@ -4,7 +4,7 @@ use async_openai::{error::OpenAIError, types::responses::OutputItem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::OpenAIModel;
+use super::{OpenAIModel, convert::patch};
 use crate::{
     context::Message,
     model::{Compaction, Completion},
@@ -81,7 +81,10 @@ impl OpenAIModel {
     fn summary_state(output: Vec<Value>) -> anyhow::Result<Vec<u8>> {
         let text = output
             .into_iter()
-            .filter_map(|item| serde_json::from_value::<OutputItem>(item).ok())
+            .filter_map(|mut item| {
+                patch(&mut item);
+                serde_json::from_value::<OutputItem>(item).ok()
+            })
             .filter_map(|item| match Message::try_from(item) {
                 Ok(Message::Assistant(text)) => Some(text),
                 _ => None,
@@ -141,7 +144,10 @@ impl OpenAIModel {
         let text = response
             .output
             .into_iter()
-            .filter_map(|item| serde_json::from_value::<OutputItem>(item).ok())
+            .filter_map(|mut item| {
+                patch(&mut item);
+                serde_json::from_value::<OutputItem>(item).ok()
+            })
             .filter_map(|item| match Message::try_from(item) {
                 Ok(Message::Assistant(text)) => Some(text),
                 _ => None,

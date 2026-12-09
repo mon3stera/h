@@ -506,3 +506,53 @@ fn patch_fills_missing_sequence_number_and_logprobs_for_gateway_events() {
         let _ = OpenAIModel::signal(event).unwrap();
     }
 }
+
+#[test]
+fn patch_fills_missing_created_at_and_usage_details_for_gateway_events() {
+    let raw_events = vec![
+        json!({
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": "resp_ad2b0d50f966",
+                "model": "gpt-6.2-sol",
+                "object": "response",
+                "output": [],
+                "status": "in_progress"
+            }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_ad2b0d50f966",
+                "model": "gpt-6.2-sol",
+                "object": "response",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            { "type": "output_text", "text": "Hi!" }
+                        ]
+                    }
+                ],
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 27,
+                    "input_tokens_details": { "cached_tokens": 0 },
+                    "output_tokens": 11,
+                    "total_tokens": 38
+                }
+            }
+        }),
+    ];
+
+    for mut raw in raw_events {
+        crate::model::openai::convert::patch(&mut raw);
+        let event: ResponseStreamEvent = serde_json::from_value(raw.clone())
+            .unwrap_or_else(|e| panic!("failed to deserialize patched event {raw}: {e}"));
+        let _ = OpenAIModel::signal(event).unwrap();
+    }
+}

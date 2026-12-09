@@ -421,10 +421,12 @@ pub(super) fn cache_write_tokens(event: &Value) -> Option<usize> {
 pub(super) fn patch(v: &mut Value) {
     match v {
         Value::Object(obj) => {
-            // Some OpenAI-compatible gateways omit `sequence_number` on
-            // `response.*` stream events and `logprobs` on text delta/done
-            // events, both of which `async-openai` requires during
-            // deserialization.
+            // Some OpenAI-compatible gateways omit fields that `async-openai`
+            // marks as required during deserialization: `sequence_number` on
+            // `response.*` stream events, `logprobs` on text delta/done events,
+            // `created_at`/`output` on `Response` objects, and
+            // `input_tokens_details`/`output_tokens_details`/`total_tokens` on
+            // `ResponseUsage` objects.
             if let Some(kind) = obj.get("type").and_then(Value::as_str).map(str::to_owned) {
                 if kind.starts_with("response.") && !obj.contains_key("sequence_number") {
                     obj.insert("sequence_number".to_string(), json!(0));
@@ -435,6 +437,52 @@ pub(super) fn patch(v: &mut Value) {
                 ) && !obj.contains_key("logprobs")
                 {
                     obj.insert("logprobs".to_string(), json!([]));
+                }
+            }
+
+            if obj.get("object").and_then(Value::as_str) == Some("response") {
+                if !obj.contains_key("created_at") {
+                    obj.insert("created_at".to_string(), json!(0));
+                }
+                if !obj.contains_key("output") {
+                    obj.insert("output".to_string(), json!([]));
+                }
+            }
+
+            if obj.contains_key("input_tokens") && obj.contains_key("output_tokens") {
+                match obj.get_mut("input_tokens_details") {
+                    Some(Value::Object(details)) => {
+                        if !details.contains_key("cached_tokens") {
+                            details.insert("cached_tokens".to_string(), json!(0));
+                        }
+                    }
+                    _ => {
+                        obj.insert(
+                            "input_tokens_details".to_string(),
+                            json!({ "cached_tokens": 0 }),
+                        );
+                    }
+                }
+                match obj.get_mut("output_tokens_details") {
+                    Some(Value::Object(details)) => {
+                        if !details.contains_key("reasoning_tokens") {
+                            details.insert("reasoning_tokens".to_string(), json!(0));
+                        }
+                    }
+                    _ => {
+                        obj.insert(
+                            "output_tokens_details".to_string(),
+                            json!({ "reasoning_tokens": 0 }),
+                        );
+                    }
+                }
+                if !obj.contains_key("total_tokens") {
+                    let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let output = obj
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    obj.insert("total_tokens".to_string(), json!(input + output));
                 }
             }
 
