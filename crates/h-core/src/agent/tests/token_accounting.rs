@@ -278,3 +278,94 @@ async fn chunked_text_is_retokenized_as_one_response() {
         "chunks are not estimated independently and summed"
     );
 }
+
+#[tokio::test]
+async fn context_breakdown_updates_at_request_boundaries_and_after_clear() {
+    let mut agent = Agent::new(SignalProvider::new(
+        [vec![
+            ModelSignal::TextDelta("answer".to_owned()),
+            completed(CompletedReason::Final),
+        ]],
+        |messages| 10 + messages.len(),
+    ));
+    agent
+        .with_context_breakdown(true)
+        .with_system_prompt("system");
+    let archive = TempArchive::new();
+    agent.with_archive_dir(&archive.path);
+    let mut events = agent.subscribe_view();
+    agent.initialize().unwrap();
+
+    let breakdowns = |events: &mut UnboundedReceiver<AgentViewEvent>| {
+        drain(events)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentViewEvent::ContextBreakdown(Some(data)) => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let initial = breakdowns(&mut events);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].system_prompt, 1, "do not count framing twice");
+    assert_eq!(initial[0].conversation, 0);
+
+    agent
+        .continue_turn("question", cancellation())
+        .await
+        .unwrap();
+    let turn = breakdowns(&mut events);
+    assert_eq!(
+        turn.iter()
+            .map(|data| data.conversation)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+
+    agent.run_command(Command::Clear).await.unwrap();
+    assert_eq!(breakdowns(&mut events), initial);
+}
+
+#[test]
+fn context_breakdown_keeps_injected_blocks_separate_from_native_message_types() {
+    use crate::event::ContextBreakdown;
+
+    let agent = Agent::new(EstimatingProvider::new([]));
+    let mut events = agent.subscribe_view();
+    let mut agent = agent;
+    agent.with_context_breakdown(true);
+    agent.broadcast_projected_breakdown(&ContextProjection {
+        messages: vec![
+            Message::System("system".to_owned()),
+            Message::System("injected memory".to_owned()),
+            Message::User("injected checkpoint".into()),
+            Message::User("ordinary user turn".into()),
+            Message::Assistant("answer".to_owned()),
+            Message::ToolCall {
+                call_id: "call".to_owned(),
+                name: "tool".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+            Message::ToolCallResult {
+                call_id: "call".to_owned(),
+                output: "result".to_owned(),
+                summary: None,
+                images: Vec::new(),
+            },
+        ],
+        memory: 1..2,
+        compartments: 2..3,
+    });
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        AgentViewEvent::ContextBreakdown(Some(ContextBreakdown {
+            system_prompt: 1,
+            memory: 1,
+            compartments: 1,
+            provider_compaction: 0,
+            conversation: 2,
+            tool_history: 2,
+            tools_and_framing: 0,
+        }))
+    ));
+}

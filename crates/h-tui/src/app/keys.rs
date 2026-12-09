@@ -45,6 +45,15 @@ impl App {
             return Flow::Continue;
         }
 
+        // Keep this global, like the compact/verbose view toggle.
+        if key.code == KeyCode::Char('g') && key.modifiers == KeyModifiers::CONTROL {
+            if key.kind == KeyEventKind::Press {
+                self.show_sidebar = !self.show_sidebar;
+            }
+
+            return Flow::Continue;
+        }
+
         if self.asking.is_some() && key.code == KeyCode::Esc {
             // Keep an outstanding ask alive until TurnFinished so cancellation
             // wins over its reply channel closing; the agent can then record

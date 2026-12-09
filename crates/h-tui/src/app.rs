@@ -20,6 +20,7 @@ mod ask;
 mod events;
 mod keys;
 mod render;
+mod sidebar;
 mod status;
 mod terminal;
 
@@ -143,4 +144,5 @@ struct App {
     /// calls set off, so this is not reset between them.
     started: Option<Instant>,
     context_window: usize,
+    show_sidebar: bool,
 }

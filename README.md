@@ -203,6 +203,13 @@ Inside the TUI:
   are detected automatically, with Unicode half-blocks as the fallback.
 - `Shift+Tab` focuses image attachments; Left/Right selects one, Backspace or
   Delete removes it, and Esc or Tab returns to text input.
+- `Ctrl+G` toggles the Context sidebar when the terminal is at least 100 columns
+  wide and 16 rows tall. It shows estimated token counts for the active system
+  prompt, injected memory index, compartments, conversation, tool history, and
+  tool definitions plus request framing. It refreshes at request boundaries
+  and after compaction. Each percentage is a share of the estimated context
+  in use, not of the model's full window. These estimates can differ from the
+  context total anchored to provider usage in the footer.
 - `Esc` cancels the active turn.
 - `Ctrl+C` exits the application.
 - `/clear` archives the current context and starts a new session.

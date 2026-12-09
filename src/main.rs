@@ -457,8 +457,11 @@ pub(crate) async fn build_session(
     )))))
     .await;
 
-    let bootstrap_fn: LoopBootstrap<model::Client> =
-        Box::new(move |agent| Box::pin(bootstrap_agent(agent, prompts, id, bootstrap)));
+    let report_context_breakdown = matches!(frontend, Frontend::Tui);
+    let bootstrap_fn: LoopBootstrap<model::Client> = Box::new(move |agent| {
+        agent.with_context_breakdown(report_context_breakdown);
+        Box::pin(bootstrap_agent(agent, prompts, id, bootstrap))
+    });
 
     let loop_fiber = root.register(AgentLoopPlugin::new(
         provider,

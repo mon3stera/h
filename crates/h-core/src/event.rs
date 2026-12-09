@@ -44,6 +44,19 @@ pub struct SubagentView {
     pub detail: Option<String>,
 }
 
+/// Local token estimates for disjoint parts of the active provider context.
+/// These are not the provider's usage numbers or the size of the session archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ContextBreakdown {
+    pub system_prompt: usize,
+    pub memory: usize,
+    pub compartments: usize,
+    pub provider_compaction: usize,
+    pub conversation: usize,
+    pub tool_history: usize,
+    pub tools_and_framing: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum CompletedReason {
     Final,
@@ -74,6 +87,8 @@ pub enum AgentViewEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         turn: Option<usize>,
     },
+    /// Estimated category counts; `None` means the estimator is unavailable.
+    ContextBreakdown(Option<ContextBreakdown>),
     /// Session-wide token accounting summed over every provider-reported
     /// request, broadcast each time a request settles. Lets the UI show the
     /// session's cache hit rate and total spend.

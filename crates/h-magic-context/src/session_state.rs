@@ -19,7 +19,7 @@ use chrono::Utc;
 use h_core::{
     context::Message,
     input::{InputPart, UserInput},
-    pipeline::ContextProjector,
+    pipeline::{ContextProjection, ContextProjector},
 };
 use parking_lot::Mutex;
 
@@ -486,6 +486,15 @@ impl ContextProjector for SessionRuntime {
         canonical: &[Message],
         streaming_buf: Option<&str>,
     ) -> Vec<Message> {
+        self.project_with_sources(session_id, canonical, streaming_buf).messages
+    }
+
+    fn project_with_sources(
+        &self,
+        session_id: &str,
+        canonical: &[Message],
+        streaming_buf: Option<&str>,
+    ) -> ContextProjection {
         let mut state = self.inner.lock();
         if state.session_id != session_id {
             let _ = self.bind_session_locked(&mut state, session_id);
@@ -503,9 +512,12 @@ impl ContextProjector for SessionRuntime {
 
         // 2. `<project_memories>` block (refreshed only on startup and
         // compartment swap-in so the static system prefix stays cache-hot).
+        let memory_start = out.len();
         if !state.memory_xml.is_empty() {
             out.push(Message::System(state.memory_xml.clone()));
         }
+
+        let compartments_start = out.len();
 
         // 3. Active compartments `[c1][c2]...[ck]`.
         for comp in &state.compartments {
@@ -517,6 +529,8 @@ impl ContextProjector for SessionRuntime {
                 .into(),
             ));
         }
+
+        let compartments_end = out.len();
 
         // 4. Active raw tail (`seq > compacted_until_seq`).
         //    Note: `ctx_reduce` ONLY replaces paragraphs inside the Organizer's
@@ -625,7 +639,11 @@ impl ContextProjector for SessionRuntime {
             out.push(Message::Assistant(buf.to_owned()));
         }
 
-        out
+        ContextProjection {
+            messages: out,
+            memory: memory_start..compartments_start,
+            compartments: compartments_start..compartments_end,
+        }
     }
 
     fn generation(&self) -> u64 {

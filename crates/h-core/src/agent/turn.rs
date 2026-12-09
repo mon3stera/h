@@ -366,6 +366,7 @@ where
             }));
         }
 
+        self.broadcast_context_breakdown();
         self.view_bus
             .broadcast(AgentViewEvent::TurnFinished { completed, error });
 

@@ -7,8 +7,8 @@ use crate::{
     input::UserInput,
     model::Model,
     pipeline::{
-        AgentPostStep, AgentPreRequest, AgentSessionBound, AgentToolGate, ContextProjectorService,
-        SessionBoundEvent,
+        AgentPostStep, AgentPreRequest, AgentSessionBound, AgentToolGate, ContextProjection,
+        ContextProjectorService, SessionBoundEvent,
     },
     tool::{DynTool, Presenter, ToolRegistry},
 };
@@ -50,6 +50,7 @@ pub struct Agent<P> {
     max_requests: Option<usize>,
     archive_dir: PathBuf,
     archive_enabled: bool,
+    report_context_breakdown: bool,
     /// The most recent provider-reported context size, when one exists. `None`
     /// means the context has no measured base yet (or it was invalidated by a
     /// compaction) and all counts come from the local estimator.
@@ -79,6 +80,7 @@ where
             max_requests: None,
             archive_dir: archive_dir(),
             archive_enabled: true,
+            report_context_breakdown: false,
             authoritative: None,
         }
     }
@@ -160,6 +162,12 @@ where
         self
     }
 
+    /// Report local token breakdowns to frontends that display them.
+    pub fn with_context_breakdown(&mut self, enabled: bool) -> &mut Self {
+        self.report_context_breakdown = enabled;
+        self
+    }
+
     pub fn subscribe_view(&self) -> UnboundedReceiver<AgentViewEvent> {
         self.view_bus.subscribe()
     }
@@ -195,6 +203,10 @@ where
     }
 
     pub(super) fn projected_messages(&self, include_buf: bool) -> Vec<crate::context::Message> {
+        self.project_context(include_buf).messages
+    }
+
+    fn project_context(&self, include_buf: bool) -> ContextProjection {
         if let Some(service) = self
             .ctx
             .as_ref()
@@ -203,15 +215,17 @@ where
             let streaming_buf = include_buf
                 .then(|| self.context.buf())
                 .filter(|buf| !buf.trim().is_empty());
-            return service
-                .0
-                .project(&self.context.id(), self.context.histories(), streaming_buf);
+            return service.0.project_with_sources(
+                &self.context.id(),
+                self.context.histories(),
+                streaming_buf,
+            );
         }
 
         if include_buf {
-            self.context.provider_messages_with_buf()
+            self.context.provider_messages_with_buf().into()
         } else {
-            self.context.provider_messages()
+            self.context.provider_messages().into()
         }
     }
 
@@ -242,6 +256,7 @@ where
             thinking_effort: self.provider.thinking_effort().map(str::to_owned),
         });
         self.refresh_token_count(None);
+        self.broadcast_context_breakdown();
 
         Ok(())
     }

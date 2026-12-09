@@ -82,7 +82,9 @@ where
             return Ok(RequestAttempt::Interrupted);
         }
 
-        let messages = self.projected_messages(false);
+        let projection = self.project_context(false);
+        self.broadcast_projected_breakdown(&projection);
+        let messages = projection.messages;
         let input_tokens = self.estimate_request_tokens(&messages);
         let mut stream = match self.open_stream(messages, cancellation).await {
             Ok(Some(stream)) => stream,

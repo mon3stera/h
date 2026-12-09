@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use h_core::{
     context::SearchView,
-    event::{AgentViewEvent, SubagentView},
+    event::{AgentViewEvent, ContextBreakdown, SubagentView},
     tool::{DisplayBlock, Presentation, ToolCallId, ToolCallStatus},
 };
 
@@ -26,6 +26,7 @@ impl TryFrom<AgentViewEvent> for RenderUnit {
             AgentViewEvent::TextDelta(_) => anyhow::bail!("must merge text delta"),
             AgentViewEvent::TurnStart
             | AgentViewEvent::TokenUsage { .. }
+            | AgentViewEvent::ContextBreakdown(_)
             | AgentViewEvent::SessionUsage { .. }
             | AgentViewEvent::SessionStarted
             | AgentViewEvent::CommandFinished(_)
@@ -174,6 +175,7 @@ pub struct ViewState {
     pub units: Vec<RenderUnit>,
     pub turn_in_progress: bool,
     pub context_tokens: Option<usize>,
+    pub context_breakdown: Option<ContextBreakdown>,
     pub turn_tokens: Option<usize>,
     /// Provider-reported totals for the whole session, driving the cache
     /// statistic on the status line. Zero until the first request settles.
@@ -237,6 +239,10 @@ pub fn reduce_view_event(state: &mut ViewState, event: AgentViewEvent) -> anyhow
             state.turn_tokens = turn;
             Ok(())
         }
+        AgentViewEvent::ContextBreakdown(breakdown) => {
+            state.context_breakdown = breakdown;
+            Ok(())
+        }
         AgentViewEvent::SessionUsage {
             input_tokens,
             output_tokens,
@@ -254,6 +260,7 @@ pub fn reduce_view_event(state: &mut ViewState, event: AgentViewEvent) -> anyhow
             state.units.clear();
             state.turn_in_progress = false;
             state.context_tokens = None;
+            state.context_breakdown = None;
             state.turn_tokens = None;
             state.session_input_tokens = 0;
             state.session_output_tokens = 0;

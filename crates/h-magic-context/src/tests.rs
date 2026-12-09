@@ -1116,7 +1116,10 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
     assert_eq!(pending_stale[0].memory_id, old_mem.id);
 
     // Verify projected context now has `[sys][<project_memories>][c1][§4§][§5§]`.
-    let projected = runtime.project("sess-c", &canonical, None);
+    let projection = runtime.project_with_sources("sess-c", &canonical, None);
+    assert_eq!(projection.memory, 1..2);
+    assert_eq!(projection.compartments, 2..3);
+    let projected = projection.messages;
     assert!(projected.iter().any(
         |m| matches!(m, Message::User(u) if u.text().contains("<compartment_checkpoint seq=\"1\""))
     ));
@@ -1171,6 +1174,12 @@ async fn async_compactor_triggers_at_65_swaps_at_80_excludes_reduced_and_archive
     assert_eq!(active_comps.len(), 1);
     assert_eq!(active_comps[0].seq, 2);
     assert!(all_comps[0].archived);
+
+    let projection = runtime.project_with_sources("sess-c", &canonical, None);
+    assert!(matches!(
+        &projection.messages[projection.compartments],
+        [Message::User(input)] if input.text().starts_with("<compartment_checkpoint seq=\"2\"")
+    ));
 
     kernel.dispose().await;
 }

@@ -10,7 +10,7 @@
 //! [`Agent::with_kernel_ctx`]; without one it runs its built-in behaviors
 //! directly.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use crate::command::Command;
 use crate::context::Message;
@@ -175,10 +175,40 @@ pub trait ContextProjector: Send + Sync + 'static {
         streaming_buf: Option<&str>,
     ) -> Vec<Message>;
 
+    /// The same projection with the positions of any injected memory and
+    /// compartment messages. Projectors without these injections can use the
+    /// default; the agent classifies the other messages by their native type.
+    fn project_with_sources(
+        &self,
+        session_id: &str,
+        canonical: &[Message],
+        streaming_buf: Option<&str>,
+    ) -> ContextProjection {
+        ContextProjection::from(self.project(session_id, canonical, streaming_buf))
+    }
+
     /// Monotonic counter incremented whenever the projection shape changes
     /// (for example after a paragraph reduction or a compartment swap).
     /// `Agent` invalidates its authoritative token snapshot when this changes.
     fn generation(&self) -> u64;
+}
+
+/// Provider-facing messages with provenance for the two injected segments.
+/// The ranges index `messages` and refer only to the active projection.
+pub struct ContextProjection {
+    pub messages: Vec<Message>,
+    pub memory: Range<usize>,
+    pub compartments: Range<usize>,
+}
+
+impl From<Vec<Message>> for ContextProjection {
+    fn from(messages: Vec<Message>) -> Self {
+        Self {
+            messages,
+            memory: 0..0,
+            compartments: 0..0,
+        }
+    }
 }
 
 /// Chorda service wrapper around [`ContextProjector`].

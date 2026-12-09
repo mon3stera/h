@@ -72,6 +72,7 @@ where
             Command::Compact => match self.compact_context().await? {
                 CompactOutcome::Applied { notice, .. } => {
                     self.refresh_token_count(None);
+                    self.broadcast_context_breakdown();
                     self.view_bus.broadcast(match notice {
                         Some(message) => AgentViewEvent::Notice(message),
                         None => AgentViewEvent::ContextCompacted,
@@ -80,6 +81,7 @@ where
                 }
                 CompactOutcome::Empty | CompactOutcome::Scheduled => {
                     self.refresh_token_count(None);
+                    self.broadcast_context_breakdown();
                     self.view_bus.broadcast(AgentViewEvent::ContextCompacted);
                     Ok(())
                 }
@@ -164,6 +166,7 @@ where
 
         self.view_bus.broadcast(AgentViewEvent::SessionStarted);
         self.refresh_token_count(None);
+        self.broadcast_context_breakdown();
 
         Ok(())
     }
