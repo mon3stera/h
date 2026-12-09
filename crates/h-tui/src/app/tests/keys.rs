@@ -29,7 +29,7 @@ async fn escape_sends_a_turn_cancellation() {
             .await,
         Flow::Continue
     );
-    assert_eq!(received.recv().await, Some(AgentCommand::Cancel));
+    assert!(matches!(received.recv().await, Some(AgentCommand::Cancel)));
 }
 
 #[tokio::test]
@@ -47,9 +47,8 @@ async fn a_submitted_prompt_is_echoed_and_sent() {
     app.handle_key(press(KeyCode::Enter, KeyModifiers::ALT), &committer)
         .await;
 
-    assert_eq!(
-        received.recv().await,
-        Some(AgentCommand::Prompt("hello".into()))
+    assert!(
+        matches!(received.recv().await, Some(AgentCommand::Prompt(input)) if input.text() == "hello")
     );
     assert!(
         matches!(app.state.units.as_slice(), [RenderUnit::Prompt(text)] if text == "hello"),
@@ -139,10 +138,10 @@ async fn command_selection_is_sent_without_becoming_a_prompt() {
     app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &committer)
         .await;
 
-    assert_eq!(
+    assert!(matches!(
         received.recv().await,
         Some(AgentCommand::Run(Command::Compact))
-    );
+    ));
     assert!(app.state.units.is_empty());
     assert_eq!(app.input.text(), "");
 }
@@ -159,10 +158,10 @@ async fn compact_shows_progress_and_blocks_submissions_until_finished() {
     app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &committer)
         .await;
 
-    assert_eq!(
+    assert!(matches!(
         received.recv().await,
         Some(AgentCommand::Run(Command::Compact))
-    );
+    ));
 
     let rows = drawn(&mut app, &mut terminal);
     assert!(
@@ -204,10 +203,10 @@ async fn clear_blocks_new_input_until_the_session_boundary_finishes() {
     app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &committer)
         .await;
 
-    assert_eq!(
+    assert!(matches!(
         received.recv().await,
         Some(AgentCommand::Run(Command::Clear))
-    );
+    ));
 
     app.handle_key(press(KeyCode::Char('x'), KeyModifiers::NONE), &committer)
         .await;
@@ -283,10 +282,10 @@ async fn effort_command_guides_selection_and_submits_chosen_level() {
     app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &committer)
         .await;
 
-    assert_eq!(
+    assert!(matches!(
         received.recv().await,
         Some(AgentCommand::Run(Command::Effort(ReasoningEffort::High)))
-    );
+    ));
 }
 
 #[tokio::test]

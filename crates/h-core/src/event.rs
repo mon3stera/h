@@ -7,9 +7,14 @@ use crate::{
     tool::{Presentation, ToolCall, ToolCallResult},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AgentCommand {
     Prompt(UserInput),
+    /// One tool-free answer from a snapshot, routed only to its read-only view.
+    Btw {
+        question: String,
+        updates: tokio::sync::mpsc::Sender<AgentViewEvent>,
+    },
     /// Background plugin notification (e.g. subagent completion or failure)
     /// that wakes an idle agent without echoing a user prompt in the UI.
     /// Bound to its originating session so queued notifications do not cross

@@ -26,7 +26,7 @@ pub struct CommandChoice {
     pub command: Option<Command>,
 }
 
-const TOP_LEVEL_CHOICES: [CommandChoice; 5] = [
+const TOP_LEVEL_CHOICES: [CommandChoice; 6] = [
     CommandChoice {
         text: "/clear",
         label: "/clear",
@@ -56,6 +56,12 @@ const TOP_LEVEL_CHOICES: [CommandChoice; 5] = [
         label: "/fork",
         description: "branch this conversation",
         command: Some(Command::Fork),
+    },
+    CommandChoice {
+        text: "/btw ",
+        label: "/btw",
+        description: "ask a side question in a tab",
+        command: None,
     },
 ];
 
@@ -202,6 +208,16 @@ impl Command {
     }
 }
 
+/// The argument of a side question, including an empty argument for usage
+/// handling. Unlike session commands, this is a standalone read-only job.
+pub fn btw_argument(input: &str) -> Option<&str> {
+    let input = input.trim();
+    let end = input.find(char::is_whitespace).unwrap_or(input.len());
+    input[..end]
+        .eq_ignore_ascii_case("/btw")
+        .then(|| input[end..].trim_start())
+}
+
 fn effort_argument_prefix(input: &str) -> Option<&str> {
     let prefix = input.get(..7)?;
     if !prefix.eq_ignore_ascii_case("/effort") {
@@ -227,8 +243,19 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["/clear", "/compact", "/dream", "/effort", "/fork"]
+            ["/clear", "/compact", "/dream", "/effort", "/fork", "/btw"]
         );
+    }
+
+    #[test]
+    fn btw_recognizes_only_the_command_and_preserves_the_question() {
+        assert_eq!(
+            btw_argument(" /BTW  Why?\nExplain. "),
+            Some("Why?\nExplain.")
+        );
+        assert_eq!(btw_argument("/btw"), Some(""));
+        assert_eq!(btw_argument("/btw-extra"), None);
+        assert_eq!(btw_argument("talk /btw"), None);
     }
 
     #[test]

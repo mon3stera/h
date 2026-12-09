@@ -13,11 +13,15 @@ use crate::{
     tool::{DynTool, Presenter, ToolRegistry},
 };
 use chorda::Ctx;
-use tokio::sync::mpsc::{Receiver, UnboundedReceiver, error::TryRecvError};
+use tokio::{
+    sync::mpsc::{Receiver, UnboundedReceiver, error::TryRecvError},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 
 use tokens::AuthoritativeSnapshot;
 
+mod btw;
 mod compact;
 mod metrics;
 mod session;
@@ -335,6 +339,7 @@ where
     /// current turn boundary.
     pub async fn run(&mut self, mut commands: Receiver<AgentCommand>) {
         let (mut queued, mut accepting) = (VecDeque::new(), true);
+        let mut side_jobs = JoinSet::new();
 
         loop {
             let command = loop {
@@ -363,6 +368,10 @@ where
                 AgentCommand::Prompt(prompt) => {
                     self.run_prompt_turn(prompt, &mut commands, &mut queued, &mut accepting)
                         .await;
+                }
+                AgentCommand::Btw { question, updates } => {
+                    while side_jobs.try_join_next().is_some() {}
+                    side_jobs.spawn(self.btw_job(question, updates));
                 }
                 AgentCommand::SystemWakeup { session_id, text } => {
                     // A wakeup queued just before a switch belongs to the old

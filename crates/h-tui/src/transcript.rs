@@ -205,6 +205,10 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn empty_sibling(&self) -> Self {
+        Self::new(self.picker.clone())
+    }
+
     /// Rebuilds the lines if the conversation or the width has changed.
     pub fn sync(&mut self, state: &ViewState, width: usize) {
         let current = Build::new(state, width);

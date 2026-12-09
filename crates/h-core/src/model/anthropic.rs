@@ -99,7 +99,7 @@ impl AnthropicModel {
 
         request.system = (!system.is_empty()).then_some(MessageContent::Blocks(system));
         request.tools = (!self.tools.is_empty()).then_some(self.tools.clone());
-        request.tool_choice = Some(json!({ "type": "auto" }));
+        request.tool_choice = (!self.tools.is_empty()).then(|| json!({ "type": "auto" }));
         request.thinking = Some(thinking(*self.reasoning_effort.lock()));
 
         Ok(request)

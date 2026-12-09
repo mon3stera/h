@@ -220,6 +220,13 @@ Inside the TUI:
   return with `h --resume <PARENT_ID>`; branches are marked `[fork]` in the
   resume picker. Usage counters start fresh, and running subagents are not
   carried over. Forking a conversation does not fork the Git worktree.
+- Submit `/btw <question>` with `Alt+Enter` to open a read-only tab that streams
+  one answer using a snapshot of the main conversation at a turn boundary.
+  It cannot call tools. The question and answer stay out of the main
+  conversation and are not saved in an archive.
+  The main conversation can continue while the answer streams. Click a tab or
+  use `Ctrl+T` to cycle, `Esc` to return to Main without closing the tab, and
+  `Ctrl+W` in a read-only tab to close it and stop any unfinished answer.
 - `/compact` manually compacts the current context into a structured Compartment.
 - `/dream` runs Dreamer verification and fact promotion for the current session.
 

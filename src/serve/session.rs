@@ -424,6 +424,13 @@ impl SessionManager {
         let id = required_str(params, "session_id")?;
         let session = self.sessions.get(id).ok_or_else(|| session_not_found(id))?;
         let command = required_str(params, "command")?;
+        if h_core::command::btw_argument(command).is_some() {
+            return Err(RpcError::new(
+                protocol::INVALID_PARAMS,
+                "/btw is only available in the terminal UI",
+            )
+            .into());
+        }
         let command = h_core::command::Command::parse(command).ok_or_else(|| {
             RpcError::new(
                 protocol::INVALID_PARAMS,

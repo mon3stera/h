@@ -1,11 +1,15 @@
 //! Keyboard, mouse, and paste handling, and sending what the user submits.
 
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use tokio::sync::mpsc::Sender;
 
-use h_core::{command::Command, event::AgentCommand, input::UserInput};
+use h_core::{
+    command::{Command, btw_argument},
+    event::AgentCommand,
+    input::UserInput,
+};
 
 use crate::{
     choice_list::ChoiceEvent,
@@ -40,14 +44,17 @@ impl App {
 
         // Ctrl+O toggles compact/verbose tool presentations anywhere in the session.
         if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.state.toggle_verbose();
+            match self.tabs.active() {
+                Some(tab) => tab.state.toggle_verbose(),
+                None => self.state.toggle_verbose(),
+            }
 
             return Flow::Continue;
         }
 
-        // Keep this global, like the compact/verbose view toggle.
+        // The sidebar describes the main conversation only.
         if key.code == KeyCode::Char('g') && key.modifiers == KeyModifiers::CONTROL {
-            if key.kind == KeyEventKind::Press {
+            if self.tabs.is_main() && key.kind == KeyEventKind::Press {
                 self.show_sidebar = !self.show_sidebar;
             }
 
@@ -72,6 +79,27 @@ impl App {
                 ChoiceEvent::Dismissed => self.asking = None,
             }
 
+            return Flow::Continue;
+        }
+
+        if key.code == KeyCode::Char('t')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.tabs.has_side_tabs()
+        {
+            if key.kind == KeyEventKind::Press {
+                self.tabs.cycle();
+            }
+            return Flow::Continue;
+        }
+
+        if !self.tabs.is_main() {
+            match key.code {
+                KeyCode::Esc => self.tabs.show_main(),
+                KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                    self.tabs.close_active();
+                }
+                _ => self.handle_tab_key(key),
+            }
             return Flow::Continue;
         }
 
@@ -126,9 +154,9 @@ impl App {
 
         let page = self.viewport as isize;
 
-        let turn_jump = key
-            .modifiers
-            .intersects(KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::ALT | KeyModifiers::CONTROL);
+        let turn_jump = key.modifiers.intersects(
+            KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::ALT | KeyModifiers::CONTROL,
+        );
 
         match key.code {
             KeyCode::PageUp => self.transcript.scroll(-page, self.viewport as usize),
@@ -159,6 +187,21 @@ impl App {
         Flow::Continue
     }
 
+    fn handle_tab_key(&mut self, key: KeyEvent) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let height = usize::from(tab.viewport);
+        match key.code {
+            KeyCode::PageUp => tab.transcript.scroll(-(height as isize), height),
+            KeyCode::PageDown => tab.transcript.scroll(height as isize, height),
+            KeyCode::Up => tab.transcript.scroll(-1, height),
+            KeyCode::Down => tab.transcript.scroll(1, height),
+            KeyCode::End => tab.transcript.pin(),
+            _ => {}
+        }
+    }
+
     async fn submit(&mut self, input: UserInput, commands: &Sender<AgentCommand>) {
         if self.pending_command.is_some() {
             tracing::warn!(event = "ui.submission_blocked", reason = "command_pending",);
@@ -167,6 +210,40 @@ impl App {
         }
 
         let text = input.text();
+        if let Some(question) = btw_argument(&text) {
+            if input.has_images() {
+                self.state.push_unit(RenderUnit::Err(
+                    "/btw accepts a text question without attachments".into(),
+                ));
+                self.transcript.pin();
+            } else if question.is_empty() {
+                self.state
+                    .push_unit(RenderUnit::Err("Usage: /btw <question>".into()));
+                self.transcript.pin();
+            } else if !self.tabs.has_room() {
+                self.state
+                    .push_unit(RenderUnit::Err("Close a tab before opening another".into()));
+                self.transcript.pin();
+            } else {
+                let (updates, receiver) = tokio::sync::mpsc::channel(64);
+                let command = AgentCommand::Btw {
+                    question: question.to_owned(),
+                    updates,
+                };
+                if commands.send(command).await.is_ok() {
+                    self.tabs.open_btw(
+                        question.to_owned(),
+                        receiver,
+                        self.transcript.empty_sibling(),
+                    );
+                } else {
+                    self.state
+                        .push_unit(RenderUnit::Err("The agent is not available".into()));
+                    self.transcript.pin();
+                }
+            }
+            return;
+        }
         if !input.has_images()
             && let Some(command) = Command::parse(&text)
         {
@@ -227,7 +304,7 @@ impl App {
     }
 
     pub(super) fn handle_paste(&mut self, text: &str) {
-        if self.asking.is_some() || self.pending_command.is_some() {
+        if !self.tabs.is_main() || self.asking.is_some() || self.pending_command.is_some() {
             return;
         }
 
@@ -256,7 +333,15 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.asking.is_none() && self.pending_command.is_none() && self.input.handle_mouse(mouse)
+        if self.asking.is_none() && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            if self.tabs.click(mouse.column, mouse.row) {
+                return;
+            }
+        }
+        if self.tabs.is_main()
+            && self.asking.is_none()
+            && self.pending_command.is_none()
+            && self.input.handle_mouse(mouse)
         {
             self.update_command_menu();
 
@@ -269,6 +354,9 @@ impl App {
             _ => return,
         };
 
-        self.transcript.scroll(step, self.viewport as usize);
+        match self.tabs.active() {
+            Some(tab) => tab.transcript.scroll(step, tab.viewport as usize),
+            None => self.transcript.scroll(step, self.viewport as usize),
+        }
     }
 }

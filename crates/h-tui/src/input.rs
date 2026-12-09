@@ -197,7 +197,7 @@ impl Input {
             return None;
         }
 
-        if !text.trim().is_empty() {
+        if !text.trim().is_empty() && h_core::command::btw_argument(&text).is_none() {
             self.remember(text);
         }
         self.show("");

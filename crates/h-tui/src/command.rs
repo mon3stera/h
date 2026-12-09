@@ -167,6 +167,7 @@ mod tests {
                 "  /dream    verify and promote session facts",
                 "  /effort   change thinking effort",
                 "  /fork     branch this conversation",
+                "  /btw      ask a side question in a tab",
             ]
         );
     }

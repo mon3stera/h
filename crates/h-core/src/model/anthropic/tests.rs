@@ -504,3 +504,35 @@ fn compacted_state_replays_as_a_marked_user_message() {
             .contains("<context_summary>\nContinue implementing the provider.")
     );
 }
+
+#[test]
+fn tool_free_stream_request_keeps_historical_tool_pairs_without_advertising_tools() {
+    let model = AnthropicModel::from_config_without_builtin_tools(AnthropicModelConfig::new(
+        "https://example.test",
+        Some("test".into()),
+        None,
+        "test-model",
+        ReasoningEffort::None,
+    ))
+    .unwrap();
+    let input = [
+        Message::User("inspect this".into()),
+        Message::ToolCall {
+            call_id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+        Message::ToolCallResult {
+            call_id: "call-1".into(),
+            output: "historical result".into(),
+            summary: None,
+            images: vec![],
+        },
+        Message::User("explain the result".into()),
+    ];
+    let request = serde_json::to_value(model.request(&input).unwrap()).unwrap();
+    assert!(request.get("tools").is_none());
+    assert!(request.get("tool_choice").is_none());
+    assert_eq!(request["messages"][1]["content"][0]["type"], "tool_use");
+    assert_eq!(request["messages"][2]["content"][0]["type"], "tool_result");
+}

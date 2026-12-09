@@ -15,7 +15,12 @@ const STATUS_HEIGHT: u16 = 1;
 
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame) {
-        let (main, sidebar) = self.split_sidebar(frame.area());
+        let area = self.tabs.render_bar(frame, frame.area());
+        if let Some(tab) = self.tabs.active() {
+            tab.render(frame, area, self.spinner, self.chase);
+            return;
+        }
+        let (main, sidebar) = self.split_sidebar(area);
         if let Some(sidebar) = sidebar {
             self.render_sidebar(frame, sidebar);
         }
@@ -71,7 +76,7 @@ impl App {
             Layout::horizontal([Constraint::Min(0), Constraint::Max(context_width)]).areas(status);
 
         let mut model = self.model_line();
-        if sidebar.is_none() && Self::can_show_sidebar(frame.area()) {
+        if sidebar.is_none() && Self::can_show_sidebar(area) {
             model.spans.push(Span::styled(
                 "  Ctrl+G Context",
                 Style::default().fg(Color::DarkGray),

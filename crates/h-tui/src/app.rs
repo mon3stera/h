@@ -22,6 +22,7 @@ mod keys;
 mod render;
 mod sidebar;
 mod status;
+mod tabs;
 mod terminal;
 
 #[cfg(test)]
@@ -109,6 +110,7 @@ async fn drive(
                     app.begin_ask(request);
                 }
             }
+            (tab, event) = app.tabs.next_update() => app.tabs.apply_updates(tab, event),
             _ = spinner.tick() => app.advance_spinner(),
         }
     }
@@ -146,4 +148,5 @@ struct App {
     started: Option<Instant>,
     context_window: usize,
     show_sidebar: bool,
+    tabs: tabs::Tabs,
 }
