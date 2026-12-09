@@ -81,9 +81,8 @@ pub enum AgentViewEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking_effort: Option<String>,
     },
-    /// A prompt the user already submitted. The live path never needs this — the
-    /// UI echoes what was typed as it is committed — but replaying an archived
-    /// session has no other way to put the user's own turns back on screen.
+    /// A committed prompt for transcript replay or a subagent view. The main
+    /// TUI echoes its own prompts locally instead of waiting for this event.
     Prompt(String),
     TextDelta(String),
     Search(SearchView),

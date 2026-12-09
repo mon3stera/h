@@ -329,6 +329,19 @@ async fn spawn_enforces_tool_denylist_runs_subagent_and_supports_followup_and_ki
     assert!(text.contains("Reviewer"));
     assert!(text.contains("aux-fast · low"));
 
+    // Late attachment replays the completed tool call and answer. The live
+    // subscription starts strictly after that snapshot.
+    let mut transcript = manager.subscribe_transcript(&id).unwrap();
+    assert!(matches!(transcript.history.first(), Some(AgentViewEvent::Prompt(text)) if text == "Review lib.rs"));
+    assert!(transcript.history.iter().any(|event| matches!(event,
+        AgentViewEvent::Tool(tool) if tool.call_id.as_str() == "c1"
+            && matches!(tool.status, h_core::tool::ToolCallStatus::Succeeded)
+    )));
+    assert!(transcript.history.iter().any(|event| matches!(event,
+        AgentViewEvent::TextDelta(text) if text == "Reviewed lib.rs: clean"
+    )));
+    assert!(transcript.updates.try_recv().is_err());
+
     // Follow-up via subagent_send reuses preserved context.
     manager
         .send(&id, "Check edge case".to_owned())
@@ -342,6 +355,12 @@ async fn spawn_enforces_tool_denylist_runs_subagent_and_supports_followup_and_ki
         waited2.agents[0].last_output.as_deref(),
         Some("Follow-up verified.")
     );
+
+    assert!(matches!(transcript.updates.try_recv(), Ok(AgentViewEvent::Prompt(text)) if text == "Check edge case"));
+    assert!(matches!(transcript.updates.try_recv(), Ok(AgentViewEvent::TurnStart)));
+    assert!(std::iter::from_fn(|| transcript.updates.try_recv().ok()).any(|event| matches!(event,
+        AgentViewEvent::TurnFinished { completed: true, .. }
+    )));
 
     // View events broadcasted Subagents snapshots with model + effort!
     let mut saw_reviewer_view = false;

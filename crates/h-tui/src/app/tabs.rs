@@ -3,6 +3,7 @@
 use std::{future::poll_fn, task::Poll, time::Instant};
 
 use h_core::event::AgentViewEvent;
+use h_subagent::manager::SubagentTranscript;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Rect},
@@ -10,10 +11,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    input::Input,
     transcript::Transcript,
     ui::{RenderUnit, ViewState, reduce_view_event},
 };
@@ -39,11 +41,38 @@ pub(super) struct Tabs {
 pub(super) struct SideTab {
     title: String,
     thinking_label: &'static str,
-    updates: Option<Receiver<AgentViewEvent>>,
+    updates: Option<TabUpdates>,
+    pub(super) subagent: Option<SubagentComposer>,
     pub(super) state: ViewState,
     pub(super) transcript: Transcript,
     pub(super) viewport: u16,
     status: TabStatus,
+}
+
+pub(super) struct SubagentComposer {
+    pub(super) id: String,
+    pub(super) input: Input,
+}
+
+enum TabUpdates {
+    Btw(Receiver<AgentViewEvent>),
+    Subagent(UnboundedReceiver<AgentViewEvent>),
+}
+
+impl TabUpdates {
+    fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Option<AgentViewEvent>> {
+        match self {
+            Self::Btw(receiver) => receiver.poll_recv(cx),
+            Self::Subagent(receiver) => receiver.poll_recv(cx),
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<AgentViewEvent, tokio::sync::mpsc::error::TryRecvError> {
+        match self {
+            Self::Btw(receiver) => receiver.try_recv(),
+            Self::Subagent(receiver) => receiver.try_recv(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +81,7 @@ enum TabStatus {
     Running(Instant),
     Done,
     Failed,
+    Detached,
 }
 
 impl TabStatus {
@@ -61,6 +91,7 @@ impl TabStatus {
             Self::Running(_) => "running",
             Self::Done => "done",
             Self::Failed => "failed",
+            Self::Detached => "no longer available",
         }
     }
 }
@@ -86,12 +117,54 @@ impl Tabs {
         self.push(SideTab {
             title: format!("BTW {}", self.next_btw),
             thinking_label: thinking_label(self.next_btw),
-            updates: Some(updates),
+            updates: Some(TabUpdates::Btw(updates)),
+            subagent: None,
             state,
             transcript,
             viewport: 0,
             status: TabStatus::Waiting,
         });
+    }
+
+    pub(super) fn select_subagent(&mut self, id: &str) -> bool {
+        if let Some(index) = self.side_tabs.iter().position(|tab| {
+            tab.subagent
+                .as_ref()
+                .is_some_and(|composer| composer.id == id)
+        }) {
+            self.selected = index + 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn open_subagent(
+        &mut self,
+        id: String,
+        title: String,
+        feed: SubagentTranscript,
+        transcript: Transcript,
+        mut input: Input,
+    ) {
+        input.seed(feed.history.iter().filter_map(|event| match event {
+            AgentViewEvent::Prompt(text) => Some(text.clone()),
+            _ => None,
+        }));
+        let mut tab = SideTab {
+            title,
+            thinking_label: thinking_label(1),
+            updates: Some(TabUpdates::Subagent(feed.updates)),
+            subagent: Some(SubagentComposer { id, input }),
+            state: ViewState::default(),
+            transcript,
+            viewport: 0,
+            status: TabStatus::Waiting,
+        };
+        for event in feed.history {
+            tab.apply_update(Some(event));
+        }
+        self.push(tab);
     }
 
     fn push(&mut self, tab: SideTab) {
@@ -119,10 +192,29 @@ impl Tabs {
 
     pub(super) fn close_active(&mut self) {
         if let Some(index) = self.selected.checked_sub(1) {
-            // Dropping the view also cancels an in-flight side request.
+            // Drops the view subscription; only /btw ties request lifetime to it.
             self.side_tabs.remove(index);
             self.show_main();
         }
+    }
+
+    pub(super) fn close_subagent_tabs(&mut self) {
+        let mut index = 0;
+        let mut selected = 0;
+        let mut remaining = 0;
+        self.side_tabs.retain(|tab| {
+            index += 1;
+            if tab.subagent.is_some() {
+                return false;
+            }
+            remaining += 1;
+            if index == self.selected {
+                selected = remaining;
+            }
+            true
+        });
+        self.selected = selected;
+        self.hitboxes.clear();
     }
 
     pub(super) fn click(&mut self, x: u16, y: u16) -> bool {
@@ -225,7 +317,9 @@ impl SideTab {
         let Some(event) = event else {
             self.updates = None;
             self.state.turn_in_progress = false;
-            if matches!(self.status, TabStatus::Waiting | TabStatus::Running(_)) {
+            if self.subagent.is_some() {
+                self.status = TabStatus::Detached;
+            } else if matches!(self.status, TabStatus::Waiting | TabStatus::Running(_)) {
                 self.status = TabStatus::Failed;
                 self.state.push_unit(RenderUnit::Err(
                     "The transcript stream closed unexpectedly".into(),
@@ -234,6 +328,9 @@ impl SideTab {
             return;
         };
         match &event {
+            AgentViewEvent::Prompt(_) if self.subagent.is_some() => {
+                self.status = TabStatus::Waiting;
+            }
             AgentViewEvent::TurnStart => self.status = TabStatus::Running(Instant::now()),
             AgentViewEvent::TurnFinished { completed, error } => {
                 self.status = if *completed {
@@ -252,6 +349,15 @@ impl SideTab {
         }
     }
 
+    pub(super) fn can_submit(&self) -> bool {
+        self.updates.is_some() && matches!(self.status, TabStatus::Done | TabStatus::Failed)
+    }
+
+    pub(super) fn mark_submitted(&mut self) {
+        self.status = TabStatus::Waiting;
+        self.transcript.pin();
+    }
+
     pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, spinner: usize, chase: usize) {
         let area = padded(area);
         let running = match self.status {
@@ -260,10 +366,21 @@ impl SideTab {
         };
         let gap = u16::from(area.height >= 6);
         let has_indicator = running.is_some() && area.height >= 3;
-        let [body, _, indicator, footer] = Layout::vertical([
+        let composer_height = self
+            .subagent
+            .as_ref()
+            .filter(|_| self.updates.is_some())
+            .map_or(0, |composer| {
+                composer
+                    .input
+                    .height(area.width)
+                    .min(area.height.saturating_sub(3))
+            });
+        let [body, _, indicator, composer_area, footer] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(gap),
             Constraint::Length(u16::from(has_indicator)),
+            Constraint::Length(composer_height),
             Constraint::Length(1),
         ])
         .areas(area);
@@ -287,12 +404,27 @@ impl SideTab {
                 indicator,
             );
         }
-        frame.render_widget(
-            Paragraph::new(format!(
+        if composer_height > 0
+            && let Some(composer) = &mut self.subagent
+        {
+            composer.input.render(frame, composer_area);
+        }
+        let footer_text = if self.subagent.is_some() {
+            let status = match self.status {
+                TabStatus::Waiting => "starting…",
+                TabStatus::Done => "idle · Alt+Enter to send",
+                TabStatus::Failed if self.updates.is_some() => "failed · Alt+Enter to retry",
+                _ => self.status.label(),
+            };
+            format!("Subagent · {status}  |  Esc Main  Ctrl+T Next  Ctrl+W Close")
+        } else {
+            format!(
                 "Read-only · {}  |  Esc Main  Ctrl+T Next  Ctrl+W Close",
                 self.status.label()
-            ))
-            .style(Style::default().fg(Color::Gray)),
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(footer_text).style(Style::default().fg(Color::Gray)),
             footer,
         );
     }

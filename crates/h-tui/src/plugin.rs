@@ -15,6 +15,7 @@ use h_core::{
     interaction::Request,
     loop_plugin::{SessionInfo, ViewEvents},
 };
+use h_subagent::SubagentManagerService;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 /// The TUI app's exit status. The host takes the receiver out of the slot and
@@ -48,6 +49,7 @@ impl Plugin for TuiPlugin {
         vec![
             ServiceKey::of::<ViewEvents>().into(),
             ServiceKey::of::<SessionInfo>().into(),
+            Dependency::soft(ServiceKey::of::<SubagentManagerService>()),
         ]
     }
 
@@ -76,6 +78,9 @@ impl Plugin for TuiPlugin {
         // the banner and any replay land in a live channel.
         let events = view.0.subscribe();
         let (prompts, context_window) = (info.prompts.clone(), info.context_window);
+        let subagents = ctx
+            .get::<SubagentManagerService>()
+            .map(|service| Arc::clone(&service.0));
 
         // The app is a single-threaded terminal loop — ratatui_textarea's
         // internal caches are !Sync, so its future can never cross threads —
@@ -95,6 +100,7 @@ impl Plugin for TuiPlugin {
                 requests,
                 prompts,
                 context_window,
+                subagents,
             ));
 
             ui_tx.send(result).ok();

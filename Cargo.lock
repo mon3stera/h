@@ -2759,6 +2759,7 @@ dependencies = [
  "crossterm",
  "futures",
  "h-core",
+ "h-subagent",
  "image",
  "pulldown-cmark",
  "ratatui",

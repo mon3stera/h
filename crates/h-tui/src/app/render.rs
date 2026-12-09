@@ -15,6 +15,7 @@ const STATUS_HEIGHT: u16 = 1;
 
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame) {
+        self.subagent_rows.clear();
         let area = self.tabs.render_bar(frame, frame.area());
         if let Some(tab) = self.tabs.active() {
             tab.render(frame, area, self.spinner, self.chase);

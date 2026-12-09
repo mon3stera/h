@@ -14,6 +14,7 @@ use h_core::{
     agent::Agent,
     config::ReasoningEffort,
     event::{AgentCommand, AgentViewEvent, SubagentRunState, SubagentView},
+    input::UserInput,
     loop_plugin::{LoopCommandSender, ViewEvents},
     model::{LlmService, Model},
     tool::ToolCatalog,
@@ -34,6 +35,7 @@ pub const NON_DELEGATABLE_TOOLS: &[&str] = &["ask", "subagent_*", "tool_expand"]
 
 pub const DEFAULT_SUBAGENT_TOOLS: &[&str] = &["read_file", "grep"];
 const MAX_RECENT_ACTIVITY: usize = 6;
+const MAX_TRANSCRIPT_EVENTS: usize = 512;
 const MAX_DETAIL_CHARS: usize = 72;
 const MAX_OUTPUT_SNIPPET_CHARS: usize = 12_000;
 
@@ -87,7 +89,62 @@ pub struct SpawnSpec {
 }
 
 enum ActorCmd {
-    RunPrompt(String),
+    RunPrompt(UserInput),
+}
+
+/// An in-memory transcript and the updates strictly after that snapshot.
+pub struct SubagentTranscript {
+    pub history: Vec<AgentViewEvent>,
+    pub updates: mpsc::UnboundedReceiver<AgentViewEvent>,
+}
+
+#[derive(Default)]
+struct TranscriptLog {
+    history: VecDeque<AgentViewEvent>,
+    subscribers: Vec<mpsc::UnboundedSender<AgentViewEvent>>,
+    truncated: bool,
+}
+
+impl TranscriptLog {
+    fn push(&mut self, event: AgentViewEvent) {
+        self.subscribers
+            .retain(|subscriber| !subscriber.is_closed() && subscriber.send(event.clone()).is_ok());
+        // Keep useful replay events rather than a copy of each streamed token
+        // or every progress redraw. Live observers still receive all updates.
+        match (&event, self.history.back_mut()) {
+            (AgentViewEvent::TextDelta(delta), Some(AgentViewEvent::TextDelta(text))) => {
+                text.push_str(delta);
+                return;
+            }
+            (AgentViewEvent::Tool(next), Some(AgentViewEvent::Tool(last)))
+                if next.call_id == last.call_id =>
+            {
+                *last = next.clone();
+                return;
+            }
+            _ => {}
+        }
+        if self.history.len() == MAX_TRANSCRIPT_EVENTS {
+            self.history.pop_front();
+            self.truncated = true;
+        }
+        self.history.push_back(event);
+    }
+
+    fn subscribe(&mut self) -> SubagentTranscript {
+        let mut history = Vec::with_capacity(self.history.len() + usize::from(self.truncated));
+        if self.truncated {
+            history.push(AgentViewEvent::Notice(
+                "Earlier subagent activity omitted".into(),
+            ));
+        }
+        history.extend(self.history.iter().cloned());
+        self.subscribers
+            .retain(|subscriber| !subscriber.is_closed());
+        let (sender, updates) = mpsc::unbounded_channel();
+        self.subscribers.push(sender);
+        SubagentTranscript { history, updates }
+    }
 }
 
 struct PendingNotification {
@@ -120,6 +177,8 @@ struct SubagentEntry {
     last_output: Option<String>,
     last_error: Option<String>,
     completion_reason: Option<&'static str>,
+    transcript: TranscriptLog,
+    report_to_main: bool,
     cmd_tx: mpsc::Sender<ActorCmd>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
@@ -250,6 +309,10 @@ impl SubagentManager {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ActorCmd>(16);
         let cancel = CancellationToken::new();
 
+        let prompt = UserInput::from(prompt);
+        let mut transcript = TranscriptLog::default();
+        transcript.push(AgentViewEvent::Prompt(prompt.display()));
+
         // Pre-queue the initial prompt before spawning the actor task.
         cmd_tx
             .try_send(ActorCmd::RunPrompt(prompt))
@@ -303,6 +366,8 @@ impl SubagentManager {
                 last_output: None,
                 last_error: None,
                 completion_reason: None,
+                transcript,
+                report_to_main: true,
                 cmd_tx,
                 cancel,
                 task,
@@ -334,15 +399,42 @@ impl SubagentManager {
             .collect())
     }
 
-    /// Sends a follow-up prompt to an existing non-running subagent actor,
-    /// resuming its preserved conversation context in the background.
+    pub fn subscribe_transcript(&self, id: &str) -> anyhow::Result<SubagentTranscript> {
+        let mut guard = self.state.lock();
+        let entry = guard
+            .agents
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown subagent id {id:?}"))?;
+        Ok(entry.transcript.subscribe())
+    }
+
+    /// Sends a follow-up assigned by the main agent. Its result is reported
+    /// through the normal main-agent notification path.
     pub async fn send(&self, id: &str, message: String) -> anyhow::Result<SubagentSnapshot> {
+        self.enqueue(id, message.trim().into(), true)
+    }
+
+    /// Resume the same actor from a frontend tab. Direct conversations don't
+    /// wake the main agent or inject their replies into its model context.
+    pub fn send_user_prompt(
+        &self,
+        id: &str,
+        prompt: UserInput,
+    ) -> anyhow::Result<SubagentSnapshot> {
+        self.enqueue(id, prompt, false)
+    }
+
+    fn enqueue(
+        &self,
+        id: &str,
+        prompt: UserInput,
+        report_to_main: bool,
+    ) -> anyhow::Result<SubagentSnapshot> {
         let id = id.trim();
         anyhow::ensure!(!id.is_empty(), "subagent id must not be empty");
-        let message = message.trim().to_owned();
-        anyhow::ensure!(!message.is_empty(), "message must not be empty");
-
-        let (cmd_tx, snapshot, prev_error) = {
+        anyhow::ensure!(!prompt.is_empty(), "message must not be empty");
+        let display = prompt.display();
+        let snapshot = {
             let mut guard = self.state.lock();
             let entry = guard
                 .agents
@@ -358,42 +450,35 @@ impl SubagentManager {
                 "subagent {id:?} ({}) was cancelled and cannot be resumed",
                 entry.name
             );
-            anyhow::ensure!(
-                !entry.cmd_tx.is_closed(),
-                "subagent {id:?} ({}) actor has already exited and cannot accept new messages",
-                entry.name
-            );
-            let prev_error = entry.last_error.clone();
+            // A settled actor has no queued turn. Keep enqueue, status and
+            // the prompt event under one lock so worker events cannot get ahead.
+            entry
+                .cmd_tx
+                .try_send(ActorCmd::RunPrompt(prompt))
+                .map_err(|error| {
+                    let reason = match error {
+                        mpsc::error::TrySendError::Closed(_) => "actor has already exited",
+                        mpsc::error::TrySendError::Full(_) => "actor queue is full",
+                    };
+                    anyhow::anyhow!("subagent {id:?} ({}): {reason}", entry.name)
+                })?;
+            entry.report_to_main = report_to_main;
             entry.state = SubagentRunState::Running;
             entry.detail = Some("resuming...".to_owned());
             entry.last_error = None;
-            // The previous answer belongs to the previous turn; a status read
-            // during the resumed turn must not report it as the new one.
             entry.last_output = None;
             entry.completion_reason = None;
-            (entry.cmd_tx.clone(), entry.to_snapshot(), prev_error)
+            entry.transcript.push(AgentViewEvent::Prompt(display));
+            entry.to_snapshot()
         };
-
         self.notify_change();
-
-        if cmd_tx.send(ActorCmd::RunPrompt(message)).await.is_err() {
-            let reason = prev_error
-                .unwrap_or_else(|| format!("subagent {id:?} actor has already exited"));
-            {
-                let mut guard = self.state.lock();
-                if let Some(entry) = guard.agents.get_mut(id)
-                    && entry.state == SubagentRunState::Running
-                {
-                    entry.state = SubagentRunState::Error;
-                    entry.detail = Some(truncate_chars(&reason, MAX_DETAIL_CHARS));
-                    entry.last_error = Some(reason.clone());
-                }
-            }
-            self.notify_change();
-            anyhow::bail!("{reason}");
-        }
-
         Ok(snapshot)
+    }
+
+    fn record_view(&self, id: &str, event: AgentViewEvent) {
+        if let Some(entry) = self.state.lock().agents.get_mut(id) {
+            entry.transcript.push(event);
+        }
     }
 
     /// Waits for the targeted (or all currently tracked) subagents to settle.
@@ -700,7 +785,7 @@ impl SubagentManager {
         error: Option<String>,
         reason: Option<&'static str>,
     ) {
-        {
+        let queued_notification = {
             let mut guard = self.state.lock();
             let Some(entry) = guard.agents.get_mut(id) else {
                 tracing::debug!(event = "subagent.finish_turn.unknown_id", id);
@@ -716,7 +801,8 @@ impl SubagentManager {
                 SubagentRunState::Cancelled => Some("cancelled"),
                 SubagentRunState::Error | SubagentRunState::Running => None,
             });
-            match state {
+            let report_to_main = entry.report_to_main;
+            let notification = match state {
                 SubagentRunState::Error => {
                     let msg = error.unwrap_or_else(|| "subagent failed".to_owned());
                     // A turn can fail *after* producing text (a budget cut, a
@@ -729,7 +815,11 @@ impl SubagentManager {
                     entry.detail = Some(truncate_chars(&msg, MAX_DETAIL_CHARS));
                     entry.last_error = Some(msg.clone());
                     entry.push_activity(format!("ERROR: {}", truncate_chars(&msg, 120)));
-                    let note = PendingNotification {
+                    entry.transcript.push(AgentViewEvent::TurnFinished {
+                        completed: false,
+                        error: Some(msg.clone()),
+                    });
+                    Some(PendingNotification {
                         id: entry.id.clone(),
                         name: entry.name.clone(),
                         model: entry.model.clone(),
@@ -737,9 +827,7 @@ impl SubagentManager {
                         state,
                         summary: msg,
                         completion_reason: entry.completion_reason,
-                    };
-                    guard.pending_notifications.retain(|n| n.id != id);
-                    guard.pending_notifications.push(note);
+                    })
                 }
                 SubagentRunState::Idle | SubagentRunState::Completed => {
                     entry.detail = None;
@@ -747,7 +835,11 @@ impl SubagentManager {
                     let clipped = truncate_chars(&text, MAX_OUTPUT_SNIPPET_CHARS);
                     entry.last_output = Some(clipped.clone());
                     entry.last_error = None;
-                    let note = PendingNotification {
+                    entry.transcript.push(AgentViewEvent::TurnFinished {
+                        completed: true,
+                        error: None,
+                    });
+                    Some(PendingNotification {
                         id: entry.id.clone(),
                         name: entry.name.clone(),
                         model: entry.model.clone(),
@@ -755,19 +847,31 @@ impl SubagentManager {
                         state: SubagentRunState::Idle,
                         summary: truncate_chars(&clipped, 2_000),
                         completion_reason: entry.completion_reason,
-                    };
-                    guard.pending_notifications.retain(|n| n.id != id);
-                    guard.pending_notifications.push(note);
+                    })
                 }
                 SubagentRunState::Cancelled => {
                     entry.detail = Some("cancelled".to_owned());
+                    entry.transcript.push(AgentViewEvent::TurnFinished {
+                        completed: false,
+                        error: Some("subagent cancelled".into()),
+                    });
+                    None
                 }
-                SubagentRunState::Running => {}
+                SubagentRunState::Running => None,
+            };
+            if report_to_main && let Some(note) = notification {
+                guard.pending_notifications.retain(|n| n.id != id);
+                guard.pending_notifications.push(note);
+                true
+            } else {
+                false
             }
-        }
+        };
 
         self.notify_change();
-        self.maybe_wake_main_agent();
+        if queued_notification {
+            self.maybe_wake_main_agent();
+        }
     }
 
     fn maybe_wake_main_agent(&self) {
@@ -898,6 +1002,18 @@ async fn run_actor(
             let mut completed_ok = false;
 
             while let Some(event) = events.recv().await {
+                if matches!(
+                    event,
+                    AgentViewEvent::TurnStart
+                        | AgentViewEvent::TextDelta(_)
+                        | AgentViewEvent::Search(_)
+                        | AgentViewEvent::Tool(_)
+                        | AgentViewEvent::Completed
+                        | AgentViewEvent::Notice(_)
+                        | AgentViewEvent::ContextCompacted
+                ) {
+                    collector_mgr.record_view(&collector_id, event.clone());
+                }
                 match event {
                     AgentViewEvent::TextDelta(delta) => current_text.push_str(&delta),
                     AgentViewEvent::Completed => {

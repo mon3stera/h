@@ -111,14 +111,7 @@ impl Input {
             return None;
         }
 
-        if key.code == KeyCode::Enter
-            && key.modifiers.intersects(
-                KeyModifiers::CONTROL
-                    | KeyModifiers::ALT
-                    | KeyModifiers::SUPER
-                    | KeyModifiers::META,
-            )
-        {
+        if Self::is_submit_key(key) {
             return self.take();
         }
 
@@ -167,6 +160,23 @@ impl Input {
         }
 
         None
+    }
+
+    pub(crate) fn is_submit_key(key: KeyEvent) -> bool {
+        key.code == KeyCode::Enter && key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+        )
+    }
+
+    pub(crate) fn empty_sibling(&self) -> Self {
+        Self::new(self.picker.clone())
+    }
+
+    pub(crate) fn current(&self) -> UserInput {
+        UserInput::from_text_and_images(
+            self.text(),
+            self.images.iter().map(|attachment| attachment.image.clone()).collect(),
+        )
     }
 
     fn cursor_at_top(&self) -> bool {

@@ -1,9 +1,11 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use futures::StreamExt;
+use h_subagent::SubagentManager;
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{Event, EventStream},
+    layout::Rect,
 };
 use ratatui_image::picker::Picker;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver};
@@ -44,6 +46,7 @@ pub async fn run(
     // What a resumed session already asked, so recall reaches back into it.
     history: Vec<String>,
     context_window: usize,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> anyhow::Result<()> {
     let (mut terminal, picker) = enter()?;
     let outcome = drive(
@@ -54,6 +57,7 @@ pub async fn run(
         &mut requests,
         history,
         context_window,
+        subagents,
     )
     .await;
 
@@ -69,9 +73,11 @@ async fn drive(
     requests: &mut Receiver<Request>,
     history: Vec<String>,
     context_window: usize,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> anyhow::Result<()> {
     let mut app = App {
         context_window,
+        subagents,
         transcript: Transcript::new(picker.clone()),
         input: Input::new(picker),
         ..App::default()
@@ -149,4 +155,6 @@ struct App {
     context_window: usize,
     show_sidebar: bool,
     tabs: tabs::Tabs,
+    subagents: Option<Arc<SubagentManager>>,
+    subagent_rows: Vec<(Rect, String)>,
 }

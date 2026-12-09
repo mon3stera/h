@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Click a subagent’s status row to watch its live transcript and send follow-ups
+  in an independent TUI tab.
 - `/btw <question>` streams a tool-free side answer into a temporary read-only
   TUI tab without adding it to the main conversation.
 - `/fork` in the TUI branches the current conversation, including Compartment

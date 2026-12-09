@@ -36,6 +36,7 @@ impl App {
                 }
             }
             AgentViewEvent::SessionStarted => {
+                self.tabs.close_subagent_tabs();
                 self.started = None;
                 self.asking = None;
                 self.pending_command = None;
@@ -44,6 +45,7 @@ impl App {
                 self.transcript.pin();
             }
             AgentViewEvent::SessionForked { .. } => {
+                self.tabs.close_subagent_tabs();
                 self.transcript.pin();
             }
             AgentViewEvent::CommandFinished(command) if self.pending_command == Some(*command) => {

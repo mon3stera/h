@@ -272,7 +272,7 @@ impl App {
         self.state.subagents.len().min(MAX_SUBAGENT_ROWS) as u16
     }
 
-    pub(super) fn render_subagents(&self, frame: &mut Frame, area: Rect) {
+    pub(super) fn render_subagents(&mut self, frame: &mut Frame, area: Rect) {
         let total = self.state.subagents.len();
         if total == 0 || area.height == 0 {
             return;
@@ -289,17 +289,18 @@ impl App {
         // Settled subagents stay listed so they can be resumed, but they must
         // never crowd a running one out of the capped rows. The sort is stable,
         // so creation order still holds inside each group.
-        let mut ordered: Vec<&SubagentView> = self.state.subagents.iter().collect();
-        ordered.sort_by_key(|subagent| subagent.state != SubagentRunState::Running);
+        let mut ordered: Vec<usize> = (0..total).collect();
+        ordered.sort_by_key(|&index| self.state.subagents[index].state != SubagentRunState::Running);
 
-        for (idx, subagent) in ordered.into_iter().take(shown_count).enumerate() {
+        for (idx, index) in ordered.into_iter().take(shown_count).enumerate() {
             let row = Rect {
                 x: area.x,
                 y: area.y + idx as u16,
                 width: area.width,
                 height: 1,
             };
-            self.render_subagent_row(frame, row, subagent);
+            self.render_subagent_row(frame, row, &self.state.subagents[index]);
+            self.subagent_rows.push((row, self.state.subagents[index].id.clone()));
         }
 
         if overflow {
@@ -334,7 +335,13 @@ impl App {
         ])
         .areas(area);
 
-        let left_line = subagent_label_line(subagent);
+        let mut left_line = subagent_label_line(subagent);
+        if self.subagents.is_some() {
+            left_line.spans.push(Span::styled(
+                "  · click to open",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         let right_line = Line::from(vec![status_span]).alignment(Alignment::Right);
 
         frame.render_widget(Paragraph::new(left_line), left);

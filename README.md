@@ -227,6 +227,11 @@ Inside the TUI:
   The main conversation can continue while the answer streams. Click a tab or
   use `Ctrl+T` to cycle, `Esc` to return to Main without closing the tab, and
   `Ctrl+W` in a read-only tab to close it and stop any unfinished answer.
+- Click a subagent’s bottom status row to open its conversation in a tab.
+  The tab shows its recent transcript and live tool output. Type a follow-up
+  and submit with `Alt+Enter` once it is idle; the same subagent continues with
+  its existing context and tools. `Esc` returns to Main and `Ctrl+W` closes
+  the view without stopping the subagent. Direct follow-ups do not wake Main.
 - `/compact` manually compacts the current context into a structured Compartment.
 - `/dream` runs Dreamer verification and fact promotion for the current session.
 

@@ -15,6 +15,7 @@ use crate::{
     choice_list::ChoiceEvent,
     clipboard::{self, Content as ClipboardContent},
     command::CommandEvent,
+    input::Input,
     ui::RenderUnit,
 };
 
@@ -93,12 +94,22 @@ impl App {
         }
 
         if !self.tabs.is_main() {
+            if key.code == KeyCode::Esc
+                && self.tabs.active().is_some_and(|tab| {
+                    tab.subagent
+                        .as_ref()
+                        .is_some_and(|composer| composer.input.attachments_focused())
+                })
+            {
+                self.handle_tab_key(key).await;
+                return Flow::Continue;
+            }
             match key.code {
                 KeyCode::Esc => self.tabs.show_main(),
                 KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
                     self.tabs.close_active();
                 }
-                _ => self.handle_tab_key(key),
+                _ => self.handle_tab_key(key).await,
             }
             return Flow::Continue;
         }
@@ -187,18 +198,59 @@ impl App {
         Flow::Continue
     }
 
-    fn handle_tab_key(&mut self, key: KeyEvent) {
+    async fn handle_tab_key(&mut self, key: KeyEvent) {
         let Some(tab) = self.tabs.active() else {
             return;
         };
         let height = usize::from(tab.viewport);
+        let read_only = tab.subagent.is_none();
+        let can_submit = tab.can_submit();
         match key.code {
             KeyCode::PageUp => tab.transcript.scroll(-(height as isize), height),
             KeyCode::PageDown => tab.transcript.scroll(height as isize, height),
-            KeyCode::Up => tab.transcript.scroll(-1, height),
-            KeyCode::Down => tab.transcript.scroll(1, height),
-            KeyCode::End => tab.transcript.pin(),
-            _ => {}
+            KeyCode::Up if read_only => tab.transcript.scroll(-1, height),
+            KeyCode::Down if read_only => tab.transcript.scroll(1, height),
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                tab.transcript.scroll(-PAGE, height);
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                tab.transcript.scroll(PAGE, height);
+            }
+            KeyCode::End if read_only => tab.transcript.pin(),
+            _ => {
+                let Some(composer) = &mut tab.subagent else {
+                    return;
+                };
+                if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL {
+                    match clipboard::read().await {
+                        Ok(ClipboardContent::Image(image)) => composer.input.add_image(image),
+                        Ok(ClipboardContent::Text(text)) => composer.input.insert_text(&text),
+                        Err(error) => tab
+                            .state
+                            .push_unit(RenderUnit::Err(format!("Clipboard: {error}"))),
+                    }
+                } else if Input::is_submit_key(key) {
+                    // Let users draft while a turn runs, but keep the draft
+                    // intact until this actor actually accepts it.
+                    if can_submit && let Some(manager) = &self.subagents {
+                        let prompt = composer.input.current();
+                        if !prompt.is_empty() {
+                            match manager.send_user_prompt(&composer.id, prompt) {
+                                Ok(_) => {
+                                    composer.input.take();
+                                    tab.mark_submitted();
+                                }
+                                Err(error) => {
+                                    tab.state.push_unit(RenderUnit::Err(error.to_string()));
+                                    tab.transcript.pin();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    composer.input.handle_key(key);
+                }
+            }
         }
     }
 
@@ -304,7 +356,16 @@ impl App {
     }
 
     pub(super) fn handle_paste(&mut self, text: &str) {
-        if !self.tabs.is_main() || self.asking.is_some() || self.pending_command.is_some() {
+        if self.asking.is_some() {
+            return;
+        }
+        if let Some(tab) = self.tabs.active() {
+            if let Some(composer) = &mut tab.subagent {
+                composer.input.insert_text(text);
+            }
+            return;
+        }
+        if self.pending_command.is_some() {
             return;
         }
 
@@ -332,11 +393,58 @@ impl App {
         }
     }
 
+    fn open_subagent(&mut self, id: &str) {
+        let Some(manager) = &self.subagents else {
+            return;
+        };
+        if self.tabs.select_subagent(id) {
+            return;
+        }
+        let result = (|| {
+            anyhow::ensure!(self.tabs.has_room(), "Close a tab before opening another");
+            let summary = self
+                .state
+                .subagents
+                .iter()
+                .find(|agent| agent.id == id)
+                .ok_or_else(|| anyhow::anyhow!("Subagent is no longer available"))?;
+            let title: String = summary.name.chars().take(24).collect();
+            let feed = manager.subscribe_transcript(id)?;
+            self.tabs.open_subagent(
+                id.to_owned(),
+                title,
+                feed,
+                self.transcript.empty_sibling(),
+                self.input.empty_sibling(),
+            );
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = result {
+            self.state.push_unit(RenderUnit::Err(error.to_string()));
+            self.transcript.pin();
+        }
+    }
+
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.asking.is_none() && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             if self.tabs.click(mouse.column, mouse.row) {
                 return;
             }
+            if self.tabs.is_main()
+                && let Some((_, id)) = self.subagent_rows.iter().find(|(row, _)| {
+                    mouse.row == row.y && mouse.column >= row.x && mouse.column < row.right()
+                })
+            {
+                let id = id.clone();
+                self.open_subagent(&id);
+                return;
+            }
+        }
+        if let Some(tab) = self.tabs.active()
+            && let Some(composer) = &mut tab.subagent
+            && composer.input.handle_mouse(mouse)
+        {
+            return;
         }
         if self.tabs.is_main()
             && self.asking.is_none()
