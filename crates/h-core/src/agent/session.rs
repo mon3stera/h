@@ -1,16 +1,20 @@
 //! Session lifecycle: archiving and autosave, session commands, resuming
 //! an archived session, and replaying the conversation onto the view.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde_json::Value;
 
-use super::{Agent, NextTurn, compact::CompactOutcome};
+use super::{Agent, NextTurn};
 use crate::{
     command::Command,
     context::{Context, Message},
     event::AgentViewEvent,
-    provider::Provider,
+    model::Model,
+    pipeline::{
+        AgentPluginCommand, AgentSessionBound, AgentSessionClosed, CompactOutcome,
+        ContextProjectorService, PluginCommandInput, SessionBoundEvent, SessionClosedEvent,
+    },
     tool::{ToolCall, ToolCallResult},
 };
 
@@ -32,7 +36,7 @@ pub(super) fn replayed_result(call_id: &str, output: &str) -> ToolCallResult {
 
 impl<P> Agent<P>
 where
-    P: Provider,
+    P: Model,
 {
     pub async fn archive(&mut self) -> anyhow::Result<()> {
         // Starting `h` and quitting straight away should not leave a titleless
@@ -65,16 +69,36 @@ where
 
         let result = match command {
             Command::Clear => self.start_session().await,
+            Command::Fork => self.fork_session().await,
             Command::Compact => match self.compact_context().await? {
-                CompactOutcome::Applied { .. } | CompactOutcome::Empty => {
+                CompactOutcome::Applied { notice, .. } => {
                     self.refresh_token_count(None);
+                    self.broadcast_context_breakdown();
+                    self.view_bus.broadcast(match notice {
+                        Some(message) => AgentViewEvent::Notice(message),
+                        None => AgentViewEvent::ContextCompacted,
+                    });
+                    Ok(())
+                }
+                CompactOutcome::Empty | CompactOutcome::Scheduled => {
+                    self.refresh_token_count(None);
+                    self.broadcast_context_breakdown();
                     self.view_bus.broadcast(AgentViewEvent::ContextCompacted);
                     Ok(())
                 }
-                CompactOutcome::Unsupported => {
+                CompactOutcome::Unsupported | CompactOutcome::Fallback => {
                     anyhow::bail!("the current provider does not support context compaction")
                 }
             },
+            Command::Dream => self.dispatch_plugin_command(command).await,
+            Command::Effort(effort) => {
+                self.provider.set_thinking_effort(effort)?;
+                self.view_bus.broadcast(AgentViewEvent::Startup {
+                    model: self.provider.name().to_owned(),
+                    thinking_effort: self.provider.thinking_effort().map(str::to_owned),
+                });
+                Ok(())
+            }
         };
 
         match &result {
@@ -99,15 +123,119 @@ where
         result
     }
 
+    async fn dispatch_plugin_command(&self, command: Command) -> anyhow::Result<()> {
+        let handled = match &self.ctx {
+            Some(ctx) => {
+                ctx.waterfall::<AgentPluginCommand, _, _>(
+                    PluginCommandInput {
+                        session_id: self.context.id(),
+                        command,
+                    },
+                    |_| async { Ok(false) },
+                )
+                .await?
+            }
+            None => false,
+        };
+
+        if !handled {
+            anyhow::bail!("no plugin handles {}", command.label());
+        }
+
+        Ok(())
+    }
+
     async fn start_session(&mut self) -> anyhow::Result<()> {
         self.archive().await?;
         self.context.start_session();
+        if self.tool.reset_expansions() {
+            let definitions = self.tool.definitions()?;
+            if let Some(provider) = Arc::get_mut(&mut self.provider) {
+                provider.reset_tools();
+                provider.define_tools(definitions)?;
+            }
+        }
         self.clear_authoritative();
         self.turn = NextTurn::Continue;
 
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentSessionBound(SessionBoundEvent {
+                session_id: self.context.id(),
+                resumed: false,
+            }));
+        }
+
         self.view_bus.broadcast(AgentViewEvent::SessionStarted);
         self.refresh_token_count(None);
+        self.broadcast_context_breakdown();
 
+        Ok(())
+    }
+
+    /// Persists and switches to a branch of the current settled conversation.
+    /// The provider and tool registry stay in place, preserving expanded tools.
+    async fn fork_session(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.archive_enabled, "forking requires session archiving");
+        anyhow::ensure!(
+            self.context.has_exchange(),
+            "there is no conversation to fork yet"
+        );
+        // The command loop runs this only between turns. Never clone an open
+        // response into a durable branch, even if a caller bypasses the loop.
+        anyhow::ensure!(
+            self.context.buf().is_empty(),
+            "wait for the turn to finish before forking"
+        );
+
+        let parent_id = self.context.id();
+        let fork = self.context.fork();
+        let session_id = fork.id();
+        self.archive().await?;
+        if let Some(projector) = self
+            .ctx
+            .as_ref()
+            .and_then(|ctx| ctx.get::<ContextProjectorService>())
+        {
+            projector
+                .0
+                .fork_session(&parent_id, &session_id, fork.histories())?;
+        }
+        fork.archive_in(&self.archive_dir).await?;
+
+        self.context = fork;
+        self.clear_authoritative();
+        self.turn = NextTurn::Continue;
+
+        if let Some(ctx) = &self.ctx {
+            if let Err(error) = ctx
+                .events()
+                .parallel(&AgentSessionClosed(SessionClosedEvent {
+                    session_id: parent_id.clone(),
+                }))
+                .await
+            {
+                tracing::warn!(event = "session.fork.close_observer_failed", error = %error);
+            }
+            // Await observers so the next turn cannot race the old organizer,
+            // subagents, or the new session's initial binding.
+            if let Err(error) = ctx
+                .events()
+                .parallel(&AgentSessionBound(SessionBoundEvent {
+                    session_id: session_id.clone(),
+                    resumed: true,
+                }))
+                .await
+            {
+                tracing::warn!(event = "session.fork.bind_observer_failed", error = %error);
+            }
+        }
+
+        self.view_bus.broadcast(AgentViewEvent::SessionForked {
+            parent_id,
+            session_id,
+        });
+        self.refresh_token_count(None);
+        self.broadcast_context_breakdown();
         Ok(())
     }
 
@@ -159,6 +287,12 @@ where
         // session totals ride along in the archive, so the cache statistic
         // picks up where the session left off.
         self.clear_authoritative();
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentSessionBound(SessionBoundEvent {
+                session_id: self.context.id(),
+                resumed: true,
+            }));
+        }
         Ok(self)
     }
 

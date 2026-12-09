@@ -24,7 +24,8 @@ use crate::{
     agent::Agent,
     bus::EventBus,
     event::{AgentCommand, AgentViewEvent},
-    provider::Provider,
+    model::Model,
+    pipeline::{AgentSessionClosed, SessionClosedEvent},
     tool::ToolSink,
 };
 use chorda::{Ctx, Dependency, Plugin, ServiceKey};
@@ -33,6 +34,29 @@ use chorda::{Ctx, Dependency, Plugin, ServiceKey};
 /// sender; the plugin takes the receiver out when the loop starts.
 pub struct LoopCommands(pub Arc<tokio::sync::Mutex<Option<mpsc::Receiver<AgentCommand>>>>);
 
+/// Weak sender handle to the main agent's command channel, published as an
+/// optional chorda service so background plugins (e.g. subagents) can wake an
+/// idle main agent with [`AgentCommand::SystemWakeup`] without keeping the
+/// command channel open past frontend shutdown.
+#[derive(Clone)]
+pub struct LoopCommandSender(pub mpsc::WeakSender<AgentCommand>);
+
+impl LoopCommandSender {
+    pub fn from_sender(sender: &mpsc::Sender<AgentCommand>) -> Self {
+        Self(sender.downgrade())
+    }
+
+    pub fn try_send(
+        &self,
+        command: AgentCommand,
+    ) -> Result<(), mpsc::error::TrySendError<AgentCommand>> {
+        match self.0.upgrade() {
+            Some(tx) => tx.try_send(command),
+            None => Err(mpsc::error::TrySendError::Closed(command)),
+        }
+    }
+}
+
 /// The start signal. The loop initializes and runs only after the host fires
 /// it, so the host can subscribe to the view events first and miss nothing.
 /// If the host drops the sender instead, the session is abandoned and the
@@ -40,7 +64,28 @@ pub struct LoopCommands(pub Arc<tokio::sync::Mutex<Option<mpsc::Receiver<AgentCo
 pub struct LoopStart(pub Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>);
 
 /// The loop's view-event bus, for frontends to subscribe to.
+#[derive(Clone)]
 pub struct ViewEvents(pub Arc<EventBus<AgentViewEvent>>);
+
+impl ViewEvents {
+    pub fn new() -> Self {
+        Self(Arc::new(EventBus::new()))
+    }
+
+    pub fn broadcast(&self, event: AgentViewEvent) {
+        self.0.broadcast(event);
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<AgentViewEvent> {
+        self.0.subscribe()
+    }
+}
+
+impl Default for ViewEvents {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// What the session is called, what prompts it remembers, and how large its
 /// context window is — what a frontend needs to render the session.
@@ -76,13 +121,13 @@ pub type LoopBootstrap<P> =
     Box<dyn for<'a> FnOnce(&'a mut Agent<P>) -> BoxFuture<'a, anyhow::Result<()>> + Send>;
 
 /// Runs the main agent loop on its own fiber.
-pub struct AgentLoopPlugin<P: Provider> {
+pub struct AgentLoopPlugin<P: Model> {
     provider: Mutex<Option<P>>,
     params: LoopParams,
     bootstrap: Mutex<Option<LoopBootstrap<P>>>,
 }
 
-impl<P: Provider> AgentLoopPlugin<P> {
+impl<P: Model> AgentLoopPlugin<P> {
     pub fn new(provider: P, params: LoopParams, bootstrap: LoopBootstrap<P>) -> Self {
         Self {
             provider: Mutex::new(Some(provider)),
@@ -93,7 +138,7 @@ impl<P: Provider> AgentLoopPlugin<P> {
 }
 
 #[chorda::async_trait]
-impl<P: Provider> Plugin for AgentLoopPlugin<P> {
+impl<P: Model> Plugin for AgentLoopPlugin<P> {
     fn name(&self) -> &str {
         "agent-loop"
     }
@@ -138,6 +183,7 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         agent
             .with_view_bus(Arc::clone(&view_bus))
             .with_kernel_ctx(ctx.clone())
+            .with_context_window(self.params.context_window)
             .with_auto_compact_token_limit(self.params.auto_compact_token_limit)
             .with_tool_summary_turn_interval(self.params.tool_summary_turn_interval)
             .with_archiving(self.params.archive);
@@ -167,6 +213,7 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
         let params = self.params.clone();
         let commands = commands.0.clone();
         let start = start.0.clone();
+        let loop_ctx = ctx.clone();
 
         ctx.spawn(async move {
             let Some(start) = start.lock().await.take() else {
@@ -195,6 +242,10 @@ impl<P: Provider> Plugin for AgentLoopPlugin<P> {
             }
 
             agent.run(command_rx).await;
+
+            loop_ctx.emit(&AgentSessionClosed(SessionClosedEvent {
+                session_id: agent.session_id(),
+            }));
 
             let archived = if params.archive {
                 let result = agent.archive().await;
@@ -229,7 +280,7 @@ mod tests {
     use super::*;
     use crate::{
         context::Message,
-        event::{CompletedReason, ProviderSignal},
+        event::{CompletedReason, ModelSignal},
         input::UserInput,
         tool::ToolDefinition,
     };
@@ -241,8 +292,8 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl Provider for TextProvider {
-        fn model(&self) -> &str {
+    impl Model for TextProvider {
+        fn name(&self) -> &str {
             "test-model"
         }
 
@@ -257,15 +308,15 @@ mod tests {
         async fn stream(
             &self,
             _input: &[Message],
-        ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+        ) -> anyhow::Result<crate::model::ModelEventStream> {
             let request = self
                 .requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
             let signals = match request {
                 0 => vec![
-                    ProviderSignal::TextDelta("hello".to_owned()),
-                    ProviderSignal::Completed {
+                    ModelSignal::TextDelta("hello".to_owned()),
+                    ModelSignal::Completed {
                         reason: CompletedReason::Final,
                         usage: None,
                     },
@@ -474,8 +525,8 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl Provider for ToolCallThenDoneProvider {
-            fn model(&self) -> &str {
+        impl Model for ToolCallThenDoneProvider {
+            fn name(&self) -> &str {
                 "test-model"
             }
 
@@ -490,7 +541,7 @@ mod tests {
             async fn stream(
                 &self,
                 input: &[Message],
-            ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+            ) -> anyhow::Result<crate::model::ModelEventStream> {
                 self.seen_messages
                     .lock()
                     .expect("seen_messages lock")
@@ -499,19 +550,15 @@ mod tests {
                 let request = self.requests.fetch_add(1, Ordering::SeqCst);
                 let signals = match request {
                     0 => vec![
-                        ProviderSignal::ToolCallStarted(ToolCall::new(
-                            "call-1",
-                            "blocked",
-                            json!({}),
-                        )),
-                        ProviderSignal::Completed {
+                        ModelSignal::ToolCallStarted(ToolCall::new("call-1", "blocked", json!({}))),
+                        ModelSignal::Completed {
                             reason: CompletedReason::NeedCall,
                             usage: None,
                         },
                     ],
                     1 => vec![
-                        ProviderSignal::TextDelta("acknowledged".to_owned()),
-                        ProviderSignal::Completed {
+                        ModelSignal::TextDelta("acknowledged".to_owned()),
+                        ModelSignal::Completed {
                             reason: CompletedReason::Final,
                             usage: None,
                         },

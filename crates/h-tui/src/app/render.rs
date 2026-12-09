@@ -3,6 +3,8 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
+    text::Span,
     widgets::Paragraph,
 };
 use unicode_width::UnicodeWidthStr;
@@ -13,6 +15,17 @@ const STATUS_HEIGHT: u16 = 1;
 
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame) {
+        self.subagent_rows.clear();
+        let area = self.tabs.render_bar(frame, frame.area());
+        if let Some(tab) = self.tabs.active() {
+            tab.render(frame, area, self.spinner, self.chase);
+            return;
+        }
+        let (main, sidebar) = self.split_sidebar(area);
+        if let Some(sidebar) = sidebar {
+            self.render_sidebar(frame, sidebar);
+        }
+
         let indicator_height = u16::from(self.state.turn_in_progress)
             .saturating_add(u16::from(self.pending_command.is_some()));
         // A gap on each side keeps the indicator from touching either the
@@ -23,9 +36,9 @@ impl App {
             Constraint::Length(indicator_gap),
             Constraint::Length(indicator_height),
             Constraint::Length(indicator_gap),
-            Constraint::Length(self.bottom_height(frame.area().width)),
+            Constraint::Length(self.bottom_height(main.width)),
         ])
-        .areas(frame.area());
+        .areas(main);
 
         self.viewport = transcript.height;
         self.render_transcript(frame, transcript);
@@ -34,11 +47,13 @@ impl App {
             frame.render_widget(Paragraph::new(self.indicator_lines()), indicator);
         }
 
-        let (composer_height, command_height) = self.composer_heights(frame.area().width);
-        let [composer, command_menu, status] = Layout::vertical([
+        let (composer_height, command_height) = self.composer_heights(main.width);
+        let subagents_height = self.subagents_height();
+        let [composer, command_menu, status, subagents] = Layout::vertical([
             Constraint::Length(composer_height),
             Constraint::Length(command_height),
             Constraint::Length(STATUS_HEIGHT),
+            Constraint::Length(subagents_height),
         ])
         .areas(bottom);
 
@@ -61,8 +76,19 @@ impl App {
         let [left, right] =
             Layout::horizontal([Constraint::Min(0), Constraint::Max(context_width)]).areas(status);
 
-        frame.render_widget(Paragraph::new(self.model_line()), left);
+        let mut model = self.model_line();
+        if sidebar.is_none() && Self::can_show_sidebar(area) {
+            model.spans.push(Span::styled(
+                "  Ctrl+G Context",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        frame.render_widget(Paragraph::new(model), left);
         frame.render_widget(Paragraph::new(self.context_line()), right);
+
+        if subagents_height > 0 {
+            self.render_subagents(frame, subagents);
+        }
     }
 
     fn bottom_height(&self, width: u16) -> u16 {
@@ -71,6 +97,7 @@ impl App {
         composer
             .saturating_add(commands)
             .saturating_add(STATUS_HEIGHT)
+            .saturating_add(self.subagents_height())
     }
 
     fn composer_heights(&self, width: u16) -> (u16, u16) {
@@ -95,5 +122,6 @@ impl App {
         let rows = self.transcript.visible(area.height as usize);
 
         frame.render_widget(Paragraph::new(rows.to_vec()), area);
+        self.transcript.render_images(frame, area);
     }
 }

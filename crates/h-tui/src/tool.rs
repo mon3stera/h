@@ -14,6 +14,8 @@ const REMOVED_WASH: Color = Color::Rgb(0x4a, 0x1e, 0x24);
 const ADDED_WASH: Color = Color::Rgb(0x1c, 0x3d, 0x28);
 
 const MUTED: Color = Color::DarkGray;
+const REMOVED_FG: Color = Color::Red;
+const ADDED_FG: Color = Color::Green;
 
 /// Where a wrapped title's later rows begin.
 const TITLE_INDENT: &str = "  ";
@@ -22,15 +24,52 @@ const TITLE_INDENT: &str = "  ";
 const BLOCK_INDENT: &str = "   ";
 const NESTED_INDENT: &str = "     ";
 
-/// Lays out one tool call: a title, then whatever the presenter attached.
-pub fn render(presentation: &Presentation, width: usize) -> Vec<Line<'static>> {
+/// Where an inline image should be painted relative to a tool's rendered lines
+/// (or relative to the full transcript after offset adjustment).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePlacement {
+    pub path: String,
+    pub row_offset: usize,
+    pub col_offset: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Output of rendering a single tool presentation, including any inline image
+/// reservations.
+pub struct RenderedTool {
+    pub lines: Vec<Line<'static>>,
+    pub images: Vec<ImagePlacement>,
+}
+
+/// Lays out one tool call: a title, its compact blocks, and — when `verbose`
+/// is enabled — its detailed blocks.
+pub fn render(presentation: &Presentation, width: usize, verbose: bool) -> Vec<Line<'static>> {
+    render_with_images(presentation, width, verbose, (8, 16)).lines
+}
+
+/// Lays out one tool call and returns both its text rows and any inline image
+/// regions positioned using the terminal cell pixel size `font_size`.
+pub fn render_with_images(
+    presentation: &Presentation,
+    width: usize,
+    verbose: bool,
+    font_size: (u16, u16),
+) -> RenderedTool {
     let mut lines = title(presentation, width);
+    let mut images = Vec::new();
 
     for block in &presentation.blocks {
-        lines.extend(render_block(block, width));
+        render_block_into(block, width, font_size, &mut lines, &mut images);
     }
 
-    lines
+    if verbose {
+        for block in &presentation.detail_blocks {
+            render_block_into(block, width, font_size, &mut lines, &mut images);
+        }
+    }
+
+    RenderedTool { lines, images }
 }
 
 /// The title, wrapped rather than left to run off the edge — a long command or
@@ -68,10 +107,82 @@ fn title(presentation: &Presentation, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn render_block_into(
+    block: &DisplayBlock,
+    width: usize,
+    font_size: (u16, u16),
+    lines: &mut Vec<Line<'static>>,
+    images: &mut Vec<ImagePlacement>,
+) {
+    match block {
+        DisplayBlock::Image {
+            path,
+            caption,
+            width: img_width,
+            height: img_height,
+            max_rows,
+        } => {
+            let (cols, rows) = fit_image_cells(*img_width, *img_height, width, *max_rows, font_size);
+            let row_offset = lines.len();
+            images.push(ImagePlacement {
+                path: path.clone(),
+                row_offset,
+                col_offset: BLOCK_INDENT.len() as u16,
+                cols,
+                rows,
+            });
+            for _ in 0..rows {
+                lines.push(Line::default());
+            }
+            if let Some(caption) = caption.as_deref().filter(|text| !text.is_empty()) {
+                lines.extend(indented(
+                    BLOCK_INDENT,
+                    "└ ",
+                    caption,
+                    width,
+                    Style::default().fg(MUTED),
+                ));
+            }
+        }
+        other => lines.extend(render_block(other, width)),
+    }
+}
+
+/// Computes the `(cols, rows)` cell box that preserves the image's aspect ratio
+/// within the available transcript width and `max_rows`.
+fn fit_image_cells(
+    img_width: u32,
+    img_height: u32,
+    transcript_width: usize,
+    max_rows: u16,
+    font_size: (u16, u16),
+) -> (u16, u16) {
+    let avail_cols = transcript_width
+        .saturating_sub(BLOCK_INDENT.len())
+        .clamp(4, u16::MAX as usize) as u16;
+    let max_rows = max_rows.clamp(1, 60);
+    let (fw, fh) = (font_size.0.max(1) as f64, font_size.1.max(1) as f64);
+
+    if img_width == 0 || img_height == 0 {
+        return (avail_cols.min(40), max_rows);
+    }
+
+    let max_px_w = avail_cols as f64 * fw;
+    let max_px_h = max_rows as f64 * fh;
+    let scale = (max_px_w / img_width as f64).min(max_px_h / img_height as f64);
+    let cols = ((img_width as f64 * scale) / fw)
+        .ceil()
+        .clamp(1.0, avail_cols as f64) as u16;
+    let rows = ((img_height as f64 * scale) / fh)
+        .ceil()
+        .clamp(1.0, max_rows as f64) as u16;
+    (cols, rows)
+}
+
 fn render_block(block: &DisplayBlock, width: usize) -> Vec<Line<'static>> {
     match block {
         DisplayBlock::Summary(summary) => {
-            indented(BLOCK_INDENT, "└ ", summary, width, Style::default())
+            indented_spans(BLOCK_INDENT, "└ ", &summary_spans(summary), width)
         }
         DisplayBlock::TextOutput { content, .. } => {
             indented(BLOCK_INDENT, "└ ", content, width, Style::default())
@@ -111,7 +222,48 @@ fn render_block(block: &DisplayBlock, width: usize) -> Vec<Line<'static>> {
         }
         DisplayBlock::Diff { lines } => diff_lines(lines, width),
         DisplayBlock::Table { headers, rows } => table_lines(headers, rows),
+        DisplayBlock::Image { path, .. } => {
+            indented(BLOCK_INDENT, "└ ", &format!("[Image: {path}]"), width, Style::default().fg(MUTED))
+        }
     }
+}
+
+/// Colours edit diff summaries of the form `"-<removed> +<added> lines"` so
+/// deletions read red and additions read green; other summaries stay plain.
+fn summary_spans(summary: &str) -> Vec<Span<'static>> {
+    if let Some((removed, added, suffix)) = parse_diff_summary(summary) {
+        return vec![
+            Span::styled(removed.to_owned(), Style::default().fg(REMOVED_FG)),
+            Span::raw(" "),
+            Span::styled(added.to_owned(), Style::default().fg(ADDED_FG)),
+            Span::raw(suffix.to_owned()),
+        ];
+    }
+
+    vec![Span::raw(summary.to_owned())]
+}
+
+fn parse_diff_summary(summary: &str) -> Option<(&str, &str, &str)> {
+    let rest = summary.strip_prefix('-')?;
+    let removed_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if removed_digits == 0 {
+        return None;
+    }
+
+    let (removed, after_removed) = summary.split_at(1 + removed_digits);
+    let after_space = after_removed.strip_prefix(" +")?;
+    let added_digits = after_space.bytes().take_while(u8::is_ascii_digit).count();
+    if added_digits == 0 {
+        return None;
+    }
+
+    let added = &after_removed[1..2 + added_digits];
+    let suffix = &after_space[added_digits..];
+    if suffix != " lines" {
+        return None;
+    }
+
+    Some((removed, added, suffix))
 }
 
 /// Wraps `body` under a glyph, keeping continuation lines under the text.
@@ -122,10 +274,26 @@ fn indented(
     width: usize,
     style: Style,
 ) -> Vec<Line<'static>> {
+    indented_spans(
+        indent,
+        glyph,
+        &[Span::styled(body.to_owned(), style)],
+        width,
+    )
+}
+
+/// Wraps pre-styled `body` spans under a glyph, keeping continuation lines
+/// aligned past the glyph.
+fn indented_spans(
+    indent: &str,
+    glyph: &str,
+    body: &[Span<'static>],
+    width: usize,
+) -> Vec<Line<'static>> {
     let lead = indent.len() + glyph.chars().count();
     let inner = width.saturating_sub(lead).max(1);
 
-    wrap(&[Span::styled(body.to_owned(), style)], inner)
+    wrap(body, inner)
         .into_iter()
         .enumerate()
         .map(|(offset, line)| {
@@ -274,6 +442,7 @@ mod tests {
             target: Some("src/main.rs".to_owned()),
             status: ToolCallStatus::Succeeded,
             blocks,
+            detail_blocks: Vec::new(),
         }
     }
 
@@ -294,9 +463,10 @@ mod tests {
     fn block_lines(presentation: &Presentation, width: usize) -> Vec<Line<'static>> {
         let mut bare = presentation.clone();
         bare.blocks = Vec::new();
+        bare.detail_blocks = Vec::new();
 
-        let title_rows = render(&bare, width).len();
-        let mut lines = render(presentation, width);
+        let title_rows = render(&bare, width, false).len();
+        let mut lines = render(presentation, width, false);
 
         lines.split_off(title_rows)
     }
@@ -315,9 +485,43 @@ mod tests {
 
     #[test]
     fn the_title_reports_the_tool_and_its_status() {
-        let lines = render(&presentation(Vec::new()), 60);
+        let lines = render(&presentation(Vec::new()), 60, false);
 
         assert_eq!(texts(&lines), ["●  Edit(src/main.rs) <- (built-in)"]);
+    }
+
+    #[test]
+    fn compact_hides_detail_blocks_and_verbose_reveals_them() {
+        let mut shown = presentation(vec![DisplayBlock::Summary("-1 +1 lines".to_owned())]);
+        shown.detail_blocks = vec![DisplayBlock::Diff {
+            lines: vec![
+                diff_line(10, DiffLineKind::Removed, "old"),
+                diff_line(10, DiffLineKind::Added, "new"),
+            ],
+        }];
+
+        let compact = texts(&render(&shown, 60, false));
+        assert_eq!(
+            compact,
+            [
+                "●  Edit(src/main.rs) <- (built-in)",
+                "   └ -1 +1 lines",
+            ]
+        );
+
+        let verbose = texts(&render(&shown, 60, true))
+            .into_iter()
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            verbose,
+            [
+                "●  Edit(src/main.rs) <- (built-in)",
+                "   └ -1 +1 lines",
+                "     10 -old",
+                "     10 +new",
+            ]
+        );
     }
 
     #[test]
@@ -326,7 +530,7 @@ mod tests {
         shown.name = "Bash".to_owned();
         shown.target = Some("cargo test --workspace --all-features -- --nocapture".to_owned());
 
-        let rows = texts(&render(&shown, 30));
+        let rows = texts(&render(&shown, 30, false));
 
         assert!(rows.len() > 1, "it should have wrapped: {rows:?}");
         assert!(
@@ -341,7 +545,7 @@ mod tests {
 
     #[test]
     fn a_title_that_fits_stays_on_one_row() {
-        assert_eq!(render(&presentation(Vec::new()), 60).len(), 1);
+        assert_eq!(render(&presentation(Vec::new()), 60, false).len(), 1);
     }
 
     #[test]
@@ -358,7 +562,7 @@ mod tests {
             let mut shown = presentation(Vec::new());
             shown.status = status;
 
-            texts(&render(&shown, 60))[0].chars().next().unwrap()
+            texts(&render(&shown, 60, false))[0].chars().next().unwrap()
         };
 
         assert_eq!(indicator(ToolCallStatus::Running), '⟳');
@@ -369,6 +573,43 @@ mod tests {
             }),
             '✗'
         );
+    }
+
+    #[test]
+    fn edit_diff_summary_colours_deletions_red_and_additions_green() {
+        let lines = block_lines(
+            &presentation(vec![DisplayBlock::Summary("-12 +34 lines".to_owned())]),
+            40,
+        );
+        assert_eq!(lines.len(), 1);
+
+        let styled: Vec<(&str, Option<Color>)> = lines[0]
+            .spans
+            .iter()
+            .map(|span| (span.content.as_ref(), span.style.fg))
+            .collect();
+        assert_eq!(
+            styled,
+            [
+                ("   └ ", None),
+                ("-12", Some(REMOVED_FG)),
+                (" ", None),
+                ("+34", Some(ADDED_FG)),
+                (" ", None),
+                ("lines", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn ordinary_summaries_are_not_recoloured() {
+        let lines = block_lines(
+            &presentation(vec![DisplayBlock::Summary(
+                "Command exited with code 1".to_owned(),
+            )]),
+            40,
+        );
+        assert!(lines[0].spans.iter().all(|span| span.style.fg.is_none()));
     }
 
     #[test]

@@ -7,28 +7,20 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use h_core::command::Command;
-
-fn label_width() -> usize {
-    Command::ALL
-        .into_iter()
-        .map(|command| command.label().len())
-        .max()
-        .unwrap_or_default()
-}
+use h_core::command::{Command, CommandChoice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandEvent {
     Ignored,
     Consumed,
-    Complete(Command),
-    Submit(Command),
+    Complete(&'static str),
+    Submit(&'static str),
 }
 
 #[derive(Default)]
 pub struct CommandMenu {
     input: String,
-    matches: Vec<Command>,
+    matches: Vec<CommandChoice>,
     selected: usize,
     dismissed: bool,
 }
@@ -77,8 +69,15 @@ impl CommandMenu {
                 self.selected = (self.selected + 1) % count;
                 CommandEvent::Consumed
             }
-            KeyCode::Tab => CommandEvent::Complete(self.matches[self.selected]),
-            KeyCode::Enter => CommandEvent::Submit(self.matches[self.selected]),
+            KeyCode::Tab => CommandEvent::Complete(self.matches[self.selected].text),
+            KeyCode::Enter => {
+                let choice = self.matches[self.selected];
+                if choice.command.is_some() {
+                    CommandEvent::Submit(choice.text)
+                } else {
+                    CommandEvent::Complete(choice.text)
+                }
+            }
             KeyCode::Esc => {
                 self.dismissed = true;
                 CommandEvent::Consumed
@@ -88,20 +87,29 @@ impl CommandMenu {
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect) {
+        let width = self.label_width();
         let lines = self
             .matches
             .iter()
             .enumerate()
-            .map(|(index, command)| self.row(index, *command))
+            .map(|(index, choice)| self.row(index, *choice, width))
             .collect::<Vec<_>>();
 
         frame.render_widget(Paragraph::new(lines), area);
     }
 
-    fn row(&self, index: usize, command: Command) -> Line<'static> {
+    fn label_width(&self) -> usize {
+        self.matches
+            .iter()
+            .map(|choice| choice.label.len())
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn row(&self, index: usize, choice: CommandChoice, width: usize) -> Line<'static> {
         let selected = index == self.selected;
         let marker = if selected { "❯ " } else { "  " };
-        let label = format!("{:<width$}", command.label(), width = label_width());
+        let label = format!("{:<width$}", choice.label, width = width);
         let style = if selected {
             Style::default().fg(Color::Cyan)
         } else {
@@ -112,7 +120,7 @@ impl CommandMenu {
             Span::styled(marker, style),
             Span::styled(label, style),
             Span::styled(
-                format!("  {}", command.description()),
+                format!("  {}", choice.description),
                 Style::default().fg(Color::DarkGray),
             ),
         ])
@@ -156,6 +164,10 @@ mod tests {
             [
                 "❯ /clear    start a new session",
                 "  /compact  compact this session",
+                "  /dream    verify and promote session facts",
+                "  /effort   change thinking effort",
+                "  /fork     branch this conversation",
+                "  /btw      ask a side question in a tab",
             ]
         );
     }
@@ -171,7 +183,26 @@ mod tests {
         );
         assert_eq!(
             menu.handle_key(press(KeyCode::Enter)),
-            CommandEvent::Submit(Command::Compact)
+            CommandEvent::Submit("/compact")
+        );
+    }
+
+    #[test]
+    fn entering_effort_completes_for_level_selection() {
+        let mut menu = CommandMenu::default();
+        menu.update("/e");
+
+        assert_eq!(
+            menu.handle_key(press(KeyCode::Enter)),
+            CommandEvent::Complete("/effort ")
+        );
+
+        menu.update("/effort ");
+        assert_eq!(menu.len(), 7);
+        menu.update("/effort h");
+        assert_eq!(
+            menu.handle_key(press(KeyCode::Enter)),
+            CommandEvent::Submit("/effort high")
         );
     }
 
@@ -185,7 +216,7 @@ mod tests {
 
         assert_eq!(
             menu.handle_key(press(KeyCode::Enter)),
-            CommandEvent::Submit(Command::Clear)
+            CommandEvent::Submit("/clear")
         );
     }
 

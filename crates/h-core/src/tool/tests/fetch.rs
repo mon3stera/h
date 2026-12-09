@@ -98,6 +98,7 @@ fn fetch_presenter_presents_successful_status() {
         id: call.id.clone(),
         outcome: ToolCallOutcome::Success(json!({ "result": "Example" })),
         summary: None,
+        images: Vec::new(),
     };
     let presentation = FetchPresenter.completed(&call, &result);
 
@@ -123,6 +124,7 @@ fn fetch_presenter_uses_failure_message_as_summary() {
             message: "404 Not Found".to_owned(),
         },
         summary: None,
+        images: Vec::new(),
     };
     let presentation = FetchPresenter.completed(&call, &result);
 

@@ -30,9 +30,9 @@ use super::{
 use crate::{
     command::Command,
     context::{Message, Search, SearchAction, SearchStatus, SearchView, SessionTotals},
-    event::{CompletedReason, ProviderSignal, Usage},
+    event::{CompletedReason, ModelSignal, Usage},
+    model::{Compaction, Identity, ModelEventStream, Protocol},
     pipeline::StepReport,
-    provider::{Compaction, Identity, Protocol, ProviderEventStream},
     tool::{
         FileBufferStore, ReadFileTool, Summary, ToolCall, ToolCallResult, ToolCallStatus,
         ToolDefinition, ToolOutput, TypedTool,
@@ -62,14 +62,14 @@ impl Drop for TempArchive {
     }
 }
 
-fn completed(reason: CompletedReason) -> ProviderSignal {
-    ProviderSignal::Completed {
+fn completed(reason: CompletedReason) -> ModelSignal {
+    ModelSignal::Completed {
         reason,
         usage: None,
     }
 }
 
-fn completed_with_usage(input_tokens: usize, output_tokens: usize) -> ProviderSignal {
+fn completed_with_usage(input_tokens: usize, output_tokens: usize) -> ModelSignal {
     completed_with_full_usage(input_tokens, output_tokens, None, None)
 }
 
@@ -78,8 +78,8 @@ fn completed_with_full_usage(
     output_tokens: usize,
     cached_tokens: Option<usize>,
     cache_write_tokens: Option<usize>,
-) -> ProviderSignal {
-    ProviderSignal::Completed {
+) -> ModelSignal {
+    ModelSignal::Completed {
         reason: CompletedReason::Final,
         usage: Some(Usage {
             input_tokens,
@@ -98,8 +98,8 @@ struct IdentifiedProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for IdentifiedProvider {
-    fn model(&self) -> &str {
+impl Model for IdentifiedProvider {
+    fn name(&self) -> &str {
         "identified-model"
     }
 
@@ -115,7 +115,7 @@ impl Provider for IdentifiedProvider {
         Some(self.identity.clone())
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         Ok(Box::pin(stream::empty()))
     }
 }
@@ -123,8 +123,8 @@ impl Provider for IdentifiedProvider {
 struct TestProvider;
 
 #[async_trait::async_trait]
-impl Provider for TestProvider {
-    fn model(&self) -> &str {
+impl Model for TestProvider {
+    fn name(&self) -> &str {
         "test-model"
     }
 
@@ -144,7 +144,7 @@ impl Provider for TestProvider {
         Ok(Some(output.len()))
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         Ok(Box::pin(stream::empty()))
     }
 }
@@ -155,8 +155,8 @@ struct CompactingProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for CompactingProvider {
-    fn model(&self) -> &str {
+impl Model for CompactingProvider {
+    fn name(&self) -> &str {
         "compacting-model"
     }
 
@@ -197,7 +197,7 @@ impl Provider for CompactingProvider {
         Ok(Some(Compaction::new(state, Some(30))))
     }
 
-    async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, input: &[Message]) -> anyhow::Result<ModelEventStream> {
         if let Some(stream_saw_compaction) = &self.stream_saw_compaction {
             let compacted = !self.input.lock().unwrap().is_empty()
                 && input
@@ -218,8 +218,8 @@ struct CapturingProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for CapturingProvider {
-    fn model(&self) -> &str {
+impl Model for CapturingProvider {
+    fn name(&self) -> &str {
         "capturing-model"
     }
 
@@ -231,7 +231,7 @@ impl Provider for CapturingProvider {
         Ok(())
     }
 
-    async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, input: &[Message]) -> anyhow::Result<ModelEventStream> {
         *self.input.lock().unwrap() = input.to_vec();
         Ok(Box::pin(stream::empty()))
     }
@@ -243,7 +243,7 @@ struct PendingStream {
 }
 
 impl Stream for PendingStream {
-    type Item = anyhow::Result<ProviderSignal>;
+    type Item = anyhow::Result<ModelSignal>;
 
     fn poll_next(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         self.polled.notify_one();
@@ -263,8 +263,8 @@ struct PendingStreamProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for PendingStreamProvider {
-    fn model(&self) -> &str {
+impl Model for PendingStreamProvider {
+    fn name(&self) -> &str {
         "pending-model"
     }
 
@@ -284,7 +284,7 @@ impl Provider for PendingStreamProvider {
         Ok(Some(text_bytes(output)))
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         Ok(Box::pin(PendingStream {
             polled: self.polled.clone(),
             dropped: self.dropped.clone(),
@@ -297,8 +297,8 @@ struct PartialProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for PartialProvider {
-    fn model(&self) -> &str {
+impl Model for PartialProvider {
+    fn name(&self) -> &str {
         "partial-model"
     }
 
@@ -318,10 +318,10 @@ impl Provider for PartialProvider {
         Ok(Some(text_bytes(output)))
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         self.handled.notify_one();
         let events =
-            stream::once(async { Ok(ProviderSignal::TextDelta("partial answer".to_owned())) })
+            stream::once(async { Ok(ModelSignal::TextDelta("partial answer".to_owned())) })
                 .chain(stream::pending());
 
         Ok(Box::pin(events))
@@ -333,8 +333,8 @@ struct ToolProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for ToolProvider {
-    fn model(&self) -> &str {
+impl Model for ToolProvider {
+    fn name(&self) -> &str {
         "tool-model"
     }
 
@@ -346,12 +346,12 @@ impl Provider for ToolProvider {
         Ok(())
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         let mut events = self
             .calls
             .iter()
             .cloned()
-            .map(ProviderSignal::ToolCallStarted)
+            .map(ModelSignal::ToolCallStarted)
             .collect::<Vec<_>>();
         events.push(completed(CompletedReason::NeedCall));
 
@@ -365,14 +365,14 @@ struct CancelAfterToolCallStream {
 }
 
 impl Stream for CancelAfterToolCallStream {
-    type Item = anyhow::Result<ProviderSignal>;
+    type Item = anyhow::Result<ModelSignal>;
 
     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         let event = match self.state {
-            0 => ProviderSignal::ToolCallStarted(ToolCall::new("call-1", "missing", json!({}))),
+            0 => ModelSignal::ToolCallStarted(ToolCall::new("call-1", "missing", json!({}))),
             1 => {
                 self.cancellation.cancel();
-                ProviderSignal::Unsupported
+                ModelSignal::Unsupported
             }
             _ => return Poll::Pending,
         };
@@ -387,8 +387,8 @@ struct CancelAfterToolCallProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for CancelAfterToolCallProvider {
-    fn model(&self) -> &str {
+impl Model for CancelAfterToolCallProvider {
+    fn name(&self) -> &str {
         "cancel-after-tool-call-model"
     }
 
@@ -400,7 +400,7 @@ impl Provider for CancelAfterToolCallProvider {
         Ok(())
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         Ok(Box::pin(CancelAfterToolCallStream {
             cancellation: self.cancellation.clone(),
             state: 0,
@@ -462,8 +462,8 @@ impl ScriptedProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for ScriptedProvider {
-    fn model(&self) -> &str {
+impl Model for ScriptedProvider {
+    fn name(&self) -> &str {
         "scripted-model"
     }
 
@@ -475,13 +475,13 @@ impl Provider for ScriptedProvider {
         Ok(())
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         let signal = self
             .reasons
             .lock()
             .unwrap()
             .pop_front()
-            .map_or(ProviderSignal::Unsupported, completed);
+            .map_or(ModelSignal::Unsupported, completed);
 
         Ok(Box::pin(stream::once(async move { Ok(signal) })))
     }
@@ -500,8 +500,8 @@ impl EstimatingProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for EstimatingProvider {
-    fn model(&self) -> &str {
+impl Model for EstimatingProvider {
+    fn name(&self) -> &str {
         "estimating-model"
     }
 
@@ -521,27 +521,27 @@ impl Provider for EstimatingProvider {
         Ok(Some(output.len()))
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         let signal = self
             .completions
             .lock()
             .unwrap()
             .pop_front()
-            .map_or(ProviderSignal::Unsupported, completed);
+            .map_or(ModelSignal::Unsupported, completed);
 
         Ok(Box::pin(stream::once(async move { Ok(signal) })))
     }
 }
 
 struct SignalProvider {
-    streams: Mutex<std::collections::VecDeque<Vec<ProviderSignal>>>,
+    streams: Mutex<std::collections::VecDeque<Vec<ModelSignal>>>,
     estimate_output: fn(&[Message]) -> usize,
     inputs: Option<Arc<Mutex<Vec<Vec<Message>>>>>,
 }
 
 impl SignalProvider {
     fn new(
-        streams: impl IntoIterator<Item = Vec<ProviderSignal>>,
+        streams: impl IntoIterator<Item = Vec<ModelSignal>>,
         estimate_output: fn(&[Message]) -> usize,
     ) -> Self {
         Self {
@@ -558,8 +558,8 @@ impl SignalProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for SignalProvider {
-    fn model(&self) -> &str {
+impl Model for SignalProvider {
+    fn name(&self) -> &str {
         "signal-model"
     }
 
@@ -579,7 +579,7 @@ impl Provider for SignalProvider {
         Ok(Some((self.estimate_output)(output)))
     }
 
-    async fn stream(&self, input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, input: &[Message]) -> anyhow::Result<ModelEventStream> {
         if let Some(inputs) = &self.inputs {
             inputs.lock().unwrap().push(input.to_vec());
         }
@@ -674,8 +674,8 @@ impl FlakyProvider {
 }
 
 #[async_trait::async_trait]
-impl Provider for FlakyProvider {
-    fn model(&self) -> &str {
+impl Model for FlakyProvider {
+    fn name(&self) -> &str {
         "flaky-model"
     }
 
@@ -687,7 +687,7 @@ impl Provider for FlakyProvider {
         Ok(())
     }
 
-    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ProviderEventStream> {
+    async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
 
         let should_fail = self
@@ -726,6 +726,7 @@ fn drain(receiver: &mut UnboundedReceiver<AgentViewEvent>) -> Vec<AgentViewEvent
     events
 }
 
+mod btw;
 mod cancellation;
 mod command_loop;
 mod compaction;

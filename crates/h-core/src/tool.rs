@@ -6,7 +6,9 @@ use serde_json::Value;
 
 mod ask;
 mod bash;
+mod display_image;
 mod edit;
+mod expand;
 mod fetch;
 mod file_buffer;
 mod grep;
@@ -19,21 +21,27 @@ mod write;
 
 pub use ask::{AskPresenter, AskTool};
 pub use bash::{BashPresenter, BashTool};
+pub use display_image::{DisplayImagePresenter, DisplayImageTool};
 pub use edit::{EditPresenter, EditTool};
+pub use expand::{
+    TOOL_EXPAND_NAME, ToolExpandPresenter, ToolExpandTool, format_deferred_tools_prompt,
+};
 pub use fetch::{FetchPresenter, FetchTool};
 pub use file_buffer::FileBufferStore;
 pub use grep::{GrepPresenter, GrepTool};
 pub use presentation::{
     DefaultPresenter, DiffLine, DiffLineKind, DisplayBlock, KeyValueEntry, Presentation, Presenter,
-    ToolCallStatus,
+    ToolCallStatus, ToolProgress, ToolProgressReporter,
 };
 pub use read::{ReadFilePresenter, ReadFileTool};
-pub use registry::{ToolContribution, ToolRegistry, ToolSink};
+pub use registry::{ToolCatalog, ToolContribution, ToolRegistry, ToolSink};
 pub use summary::Summary;
 pub use write::{WriteFilePresenter, WriteFileTool};
 
 #[cfg(test)]
 pub use bash::{BashToolArgs, BashToolOutput};
+#[cfg(test)]
+pub use display_image::DisplayImageToolArgs;
 #[cfg(test)]
 pub use edit::EditToolArgs;
 #[cfg(test)]
@@ -95,6 +103,17 @@ pub trait TypedTool: Send + Sync + 'static {
 
     async fn call(&self, arguments: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>>;
 
+    /// Variant of [`Self::call`] that receives a reporter for live progress
+    /// updates while executing. Tools without incremental output inherit the
+    /// default delegation to [`Self::call`].
+    async fn call_with_progress(
+        &self,
+        arguments: Self::Arguments,
+        _progress: ToolProgressReporter,
+    ) -> anyhow::Result<ToolOutput<Self::Output>> {
+        self.call(arguments).await
+    }
+
     /// Renders the retained summary as a compact replacement for an older
     /// successful result. `None` keeps the original result unchanged.
     fn compact(&self, _summary: &Summary) -> anyhow::Result<Option<String>> {
@@ -121,6 +140,14 @@ pub trait DynTool: Send + Sync {
     fn definition(&self) -> anyhow::Result<ToolDefinition>;
 
     async fn call(&self, arguments: Value) -> anyhow::Result<ToolOutput<Value>>;
+
+    async fn call_with_progress(
+        &self,
+        arguments: Value,
+        _progress: ToolProgressReporter,
+    ) -> anyhow::Result<ToolOutput<Value>> {
+        self.call(arguments).await
+    }
 
     fn compact(&self, summary: &Summary) -> anyhow::Result<Option<String>>;
 
@@ -151,11 +178,28 @@ where
     async fn call(&self, arguments: Value) -> anyhow::Result<ToolOutput<Value>> {
         let arguments = serde_json::from_value::<T::Arguments>(arguments)?;
         let output = TypedTool::call(self, arguments).await?;
-        let (value, summary) = output.into_parts();
+        let (value, summary, images) = output.into_parts();
 
         Ok(ToolOutput {
             value: serde_json::to_value(value)?,
             summary,
+            images,
+        })
+    }
+
+    async fn call_with_progress(
+        &self,
+        arguments: Value,
+        progress: ToolProgressReporter,
+    ) -> anyhow::Result<ToolOutput<Value>> {
+        let arguments = serde_json::from_value::<T::Arguments>(arguments)?;
+        let output = TypedTool::call_with_progress(self, arguments, progress).await?;
+        let (value, summary, images) = output.into_parts();
+
+        Ok(ToolOutput {
+            value: serde_json::to_value(value)?,
+            summary,
+            images,
         })
     }
 
@@ -173,6 +217,7 @@ where
 pub struct ToolOutput<T> {
     value: T,
     summary: Option<Summary>,
+    images: Vec<crate::input::Image>,
 }
 
 impl<T> ToolOutput<T> {
@@ -180,11 +225,22 @@ impl<T> ToolOutput<T> {
         Self {
             value,
             summary: None,
+            images: Vec::new(),
         }
     }
 
     pub fn with_summary(mut self, summary: Summary) -> Self {
         self.summary = Some(summary);
+        self
+    }
+
+    pub fn with_image(mut self, image: crate::input::Image) -> Self {
+        self.images.push(image);
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<crate::input::Image>) -> Self {
+        self.images = images;
         self
     }
 
@@ -196,12 +252,16 @@ impl<T> ToolOutput<T> {
         self.summary.as_ref()
     }
 
+    pub fn images(&self) -> &[crate::input::Image] {
+        &self.images
+    }
+
     pub fn into_value(self) -> T {
         self.value
     }
 
-    fn into_parts(self) -> (T, Option<Summary>) {
-        (self.value, self.summary)
+    fn into_parts(self) -> (T, Option<Summary>, Vec<crate::input::Image>) {
+        (self.value, self.summary, self.images)
     }
 }
 
@@ -267,6 +327,8 @@ pub struct ToolCallResult {
     id: ToolCallId,
     outcome: ToolCallOutcome,
     summary: Option<Summary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<crate::input::Image>,
 }
 
 impl ToolCallResult {
@@ -275,6 +337,7 @@ impl ToolCallResult {
             id: id.into(),
             outcome: ToolCallOutcome::Success(output),
             summary: None,
+            images: Vec::new(),
         }
     }
 
@@ -287,7 +350,13 @@ impl ToolCallResult {
             id: id.into(),
             outcome: ToolCallOutcome::Success(output),
             summary,
+            images: Vec::new(),
         }
+    }
+
+    pub fn with_images(mut self, images: Vec<crate::input::Image>) -> Self {
+        self.images = images;
+        self
     }
 
     pub fn failure(id: impl Into<ToolCallId>, message: impl Into<String>) -> Self {
@@ -297,6 +366,7 @@ impl ToolCallResult {
                 message: message.into(),
             },
             summary: None,
+            images: Vec::new(),
         }
     }
 
@@ -310,6 +380,10 @@ impl ToolCallResult {
 
     pub fn summary(&self) -> Option<&Summary> {
         self.summary.as_ref()
+    }
+
+    pub fn images(&self) -> &[crate::input::Image] {
+        &self.images
     }
 
     pub fn into_provider_output(self) -> String {

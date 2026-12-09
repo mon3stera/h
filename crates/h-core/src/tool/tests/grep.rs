@@ -146,6 +146,7 @@ fn grep_presenter_hides_successful_output() {
         id: call.id.clone(),
         outcome: ToolCallOutcome::Success(json!({ "results": results })),
         summary: None,
+        images: Vec::new(),
     };
 
     let presentation = GrepPresenter.completed(&call, &result);
@@ -167,6 +168,7 @@ fn grep_presenter_presents_failure() {
             message: "unclosed character class".to_owned(),
         },
         summary: None,
+        images: Vec::new(),
     };
 
     let presentation = GrepPresenter.completed(&call, &result);

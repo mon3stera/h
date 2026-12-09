@@ -28,8 +28,8 @@ fn temporary_file(name: &str) -> PathBuf {
 }
 
 fn diff_of(presentation: &Presentation) -> Vec<DiffLine> {
-    let DisplayBlock::Diff { lines } = &presentation.blocks[1] else {
-        panic!("expected a diff block");
+    let DisplayBlock::Diff { lines } = &presentation.detail_blocks[0] else {
+        panic!("expected a diff block in detail_blocks");
     };
 
     lines.clone()

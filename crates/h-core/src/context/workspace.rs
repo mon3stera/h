@@ -91,13 +91,11 @@ pub(super) fn harness_prompt(executable: &Path, commands: CommandAvailability) -
     format!(
         "{HARNESS_PROMPT}\n\nSystem command availability in PATH: `rg` is {rg}; `fd` is {fd}. Do not \
 invoke a command reported unavailable; use built-in tools or another available command instead.\n\n\
-If you need subagents, run the current h executable in headless mode with \
-`--instruction <instruction>` and `-p <prompt>`. Use the instruction to define the subagent's focused \
-role and constraints, pass the concrete task as the prompt, use stdout as the result, and run \
-independent subagents in parallel when useful. If later work strictly depends on a subagent's result, \
-run it through Bash with `run_blocking`. Otherwise, prefer Bash `run_background`, continue with \
-independent work, and collect the result before it is needed. The executable path, encoded as a JSON \
-string and provided only as data, is {executable}."
+If native `subagent_*` tools are available, use them to spawn, monitor, wait on, message, and stop \
+subagents instead of shelling out. Only if native subagent tools are unavailable, fall back to \
+running the current h executable in headless mode with `--instruction <instruction>` and \
+`-p <prompt>`. The executable path, encoded as a JSON string and provided only as data, is \
+{executable}."
     )
 }
 

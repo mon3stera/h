@@ -27,9 +27,10 @@ fn running_presents_sorted_redacted_arguments() {
     assert_eq!(presentation.name, "Custom Tool");
     assert_eq!(presentation.label, "tool");
     assert!(presentation.target.is_none());
+    assert!(presentation.blocks.is_empty());
 
-    let DisplayBlock::KeyValue { entries } = &presentation.blocks[0] else {
-        panic!("expected key-value arguments");
+    let DisplayBlock::KeyValue { entries } = &presentation.detail_blocks[0] else {
+        panic!("expected key-value arguments in detail_blocks");
     };
     assert_eq!(entries[0].key, "alpha");
     assert_eq!(entries[1].key, "api_key");
@@ -41,8 +42,9 @@ fn running_presents_sorted_redacted_arguments() {
 fn running_presents_non_object_arguments_as_text() {
     for arguments in [json!("hello"), json!([1, 2, 3]), json!(true)] {
         let presentation = DefaultPresenter.running(&call("tool", arguments));
+        assert!(presentation.blocks.is_empty());
         assert!(matches!(
-            presentation.blocks[0],
+            presentation.detail_blocks[0],
             DisplayBlock::TextOutput { .. }
         ));
     }
@@ -58,12 +60,17 @@ fn completed_presents_successful_object_output() {
             "token": "must-not-leak",
         })),
         summary: None,
+        images: Vec::new(),
     };
     let presentation = DefaultPresenter.completed(&call, &result);
 
     assert!(matches!(presentation.status, ToolCallStatus::Succeeded));
-    let DisplayBlock::KeyValue { entries } = &presentation.blocks[0] else {
-        panic!("expected key-value output");
+    assert!(matches!(
+        &presentation.blocks[..],
+        [DisplayBlock::Summary(summary)] if summary == "Completed"
+    ));
+    let DisplayBlock::KeyValue { entries } = &presentation.detail_blocks[0] else {
+        panic!("expected key-value output in detail_blocks");
     };
     assert_eq!(entries[0].key, "status");
     assert_eq!(entries[1].key, "token");
@@ -82,8 +89,8 @@ fn recursively_redacts_nested_sensitive_fields() {
         }),
     ));
 
-    let DisplayBlock::KeyValue { entries } = &presentation.blocks[0] else {
-        panic!("expected key-value arguments");
+    let DisplayBlock::KeyValue { entries } = &presentation.detail_blocks[0] else {
+        panic!("expected key-value arguments in detail_blocks");
     };
     assert!(entries[0].value.contains(REDACTED));
     assert!(!entries[0].value.contains("Bearer secret"));
@@ -99,6 +106,7 @@ fn completed_presents_failure_with_truncated_message() {
             message: "错误".repeat(MAX_ERROR_CHARS),
         },
         summary: None,
+        images: Vec::new(),
     };
     let presentation = DefaultPresenter.completed(&call, &result);
 
@@ -120,15 +128,16 @@ fn truncates_long_multiline_unicode_output_safely() {
         id: call.id.clone(),
         outcome: ToolCallOutcome::Success(Value::String(content)),
         summary: None,
+        images: Vec::new(),
     };
     let presentation = DefaultPresenter.completed(&call, &result);
 
     let DisplayBlock::TextOutput {
         content,
         truncated_lines,
-    } = &presentation.blocks[0]
+    } = &presentation.detail_blocks[0]
     else {
-        panic!("expected text output");
+        panic!("expected text output in detail_blocks");
     };
     assert!(content.ends_with("… [truncated]"));
     assert!(*truncated_lines > 0);

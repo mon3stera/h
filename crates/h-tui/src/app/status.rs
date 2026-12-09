@@ -3,14 +3,25 @@
 use std::time::Duration;
 
 use ratatui::{
-    layout::Alignment,
-    style::{Color, Style},
+    Frame,
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
+    widgets::Paragraph,
+};
+use unicode_width::UnicodeWidthStr;
+
+use h_core::{
+    command::Command,
+    context::SearchStatus,
+    event::{SubagentRunState, SubagentView},
+    tool::ToolCallStatus,
 };
 
-use h_core::command::Command;
-
-use crate::{format_tokens, rainbow_spans};
+use crate::{
+    format_tokens, rainbow_spans,
+    ui::{RenderUnit, ToolGroupKind, tool_group_kind},
+};
 
 use super::App;
 
@@ -19,67 +30,96 @@ const SPINNER: [&str; 4] = ["◜", "◝", "◟", "◞"];
 
 pub(super) const SPINNER_PERIOD: Duration = Duration::from_millis(200);
 
-/// The spinner word, always shown whole.
-pub(super) const SPINNER_WORD: &str = "h-ing...";
+const CHASE_WIDTH: usize = 4;
+const THINKING_LABELS: [&str; 2] = ["h-ing...", "Thinking..."];
 
-/// One chase step per character of [`SPINNER_WORD`] (ASCII, so byte length
-/// equals character count), plus a rest frame where the whole word is back in
-/// the default color before the gray wave restarts.
-const SPINNER_CHASE_PERIOD: usize = SPINNER_WORD.len() + 1;
+/// Pick once per turn/tab, not per frame, so the label doesn't flicker.
+pub(super) fn thinking_label(number: usize) -> &'static str {
+    THINKING_LABELS[number.saturating_sub(1) % THINKING_LABELS.len()]
+}
+
+/// Maximum rows reserved at the very bottom for subagent status entries.
+const MAX_SUBAGENT_ROWS: usize = 5;
+
+/// The main and read-only views share the animation, but show different controls.
+pub(super) fn turn_spinner(
+    label: &'static str,
+    spinner: usize,
+    chase: usize,
+    elapsed: Option<Duration>,
+    tokens: Option<usize>,
+    hint: &'static str,
+) -> Line<'static> {
+    let muted = Style::default().fg(Color::DarkGray);
+    let mut spans = vec![Span::styled(
+        format!("{} ", SPINNER[spinner]),
+        Style::default().fg(Color::Cyan),
+    )];
+    // Slide a four-character band through the word, then rest for a frame.
+    let len = label.chars().count();
+    let band_width = CHASE_WIDTH.min(len);
+    let windows = len - band_width + 1;
+    let band_start = (chase % (windows + 1)).checked_sub(1);
+    spans.extend(label.chars().enumerate().map(|(index, character)| {
+        let style = if band_start.is_some_and(|start| (start..start + band_width).contains(&index))
+        {
+            muted
+        } else {
+            Style::default()
+        };
+        Span::styled(character.to_string(), style)
+    }));
+    if let Some(elapsed) = elapsed {
+        let tokens = tokens
+            .map(|tokens| format!(" ↓ {}", format_tokens(tokens)))
+            .unwrap_or_default();
+        spans.push(Span::styled(
+            format!(" ({}s{tokens})", elapsed.as_secs()),
+            muted,
+        ));
+    }
+    if !hint.is_empty() {
+        spans.push(Span::styled(hint, muted));
+    }
+    Line::from(spans)
+}
 
 impl App {
     pub(super) fn advance_spinner(&mut self) {
         self.spinner = (self.spinner + 1) % SPINNER.len();
-        self.chase = (self.chase + 1) % SPINNER_CHASE_PERIOD;
+        self.chase = self.chase.wrapping_add(1);
     }
 
     pub(super) fn spinner_line(&self) -> Line<'static> {
-        let glyph = SPINNER[self.spinner];
-        let elapsed = self
-            .started
-            .map(|started| {
-                let tokens = self
-                    .state
-                    .turn_tokens
-                    .map(|tokens| format!(" ↓ {}", format_tokens(tokens)))
-                    .unwrap_or_default();
-
-                format!(" ({}s{tokens})", started.elapsed().as_secs())
-            })
-            .unwrap_or_default();
-
-        let mut spans = vec![Span::styled(
-            format!("{glyph} "),
-            Style::default().fg(Color::Cyan),
-        )];
-        spans.extend(self.chase_word());
-        spans.push(Span::styled(elapsed, Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
+        turn_spinner(
+            self.spinner_label(),
+            self.spinner,
+            self.chase,
+            self.started.map(|started| started.elapsed()),
+            self.state.turn_tokens,
             "  Esc to cancel",
-            Style::default().fg(Color::DarkGray),
-        ));
-
-        Line::from(spans)
+        )
     }
 
-    /// The spinner word with one character grayed out at a time, moving left
-    /// to right. The first step of each cycle shows the whole word in the
-    /// default color.
-    fn chase_word(&self) -> Vec<Span<'static>> {
-        let gray = Style::default().fg(Color::DarkGray);
-        let gray_position = self.chase.checked_sub(1);
-
-        SPINNER_WORD
-            .chars()
-            .enumerate()
-            .map(|(position, character)| {
-                if gray_position == Some(position) {
-                    Span::styled(character.to_string(), gray)
-                } else {
-                    Span::raw(character.to_string())
+    fn spinner_label(&self) -> &'static str {
+        let units = &self.state.units[self.turn_start_unit.min(self.state.units.len())..];
+        for unit in units.iter().rev() {
+            match unit {
+                RenderUnit::Tool(tool) if matches!(tool.status, ToolCallStatus::Running) => {
+                    return match tool_group_kind(&tool.name) {
+                        Some(ToolGroupKind::Explore) => "Exploring...",
+                        Some(ToolGroupKind::Edit) => "Editing...",
+                        _ if tool.name == "Write" => "Editing...",
+                        _ => "Running...",
+                    };
                 }
-            })
-            .collect()
+                RenderUnit::Search(search) if search.status() == SearchStatus::Running => {
+                    return "Exploring...";
+                }
+                _ => {}
+            }
+        }
+        thinking_label(self.turn_number)
     }
 
     pub(super) fn indicator_lines(&self) -> Vec<Line<'static>> {
@@ -102,6 +142,9 @@ impl App {
             match command {
                 Command::Clear => "starting session...",
                 Command::Compact => "compacting...",
+                Command::Dream => "dreaming...",
+                Command::Effort(_) => "updating thinking effort...",
+                Command::Fork => "forking session...",
             },
         );
 
@@ -123,6 +166,13 @@ impl App {
             if let Some(effort) = &startup.thinking_effort {
                 spans.push(Span::styled(format!(" · {effort}"), muted));
             }
+        }
+
+        if self.state.verbose {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", muted));
+            }
+            spans.push(Span::styled("verbose", Style::default().fg(Color::Cyan)));
         }
 
         Line::from(spans)
@@ -217,6 +267,132 @@ impl App {
     pub(super) fn context_line(&self) -> Line<'static> {
         Line::from(self.context_spans()).alignment(Alignment::Right)
     }
+
+    pub(super) fn subagents_height(&self) -> u16 {
+        self.state.subagents.len().min(MAX_SUBAGENT_ROWS) as u16
+    }
+
+    pub(super) fn render_subagents(&mut self, frame: &mut Frame, area: Rect) {
+        let total = self.state.subagents.len();
+        if total == 0 || area.height == 0 {
+            return;
+        }
+
+        let visible_rows = (area.height as usize).min(MAX_SUBAGENT_ROWS);
+        let overflow = total > visible_rows;
+        let shown_count = if overflow {
+            visible_rows.saturating_sub(1)
+        } else {
+            total.min(visible_rows)
+        };
+
+        // Settled subagents stay listed so they can be resumed, but they must
+        // never crowd a running one out of the capped rows. The sort is stable,
+        // so creation order still holds inside each group.
+        let mut ordered: Vec<usize> = (0..total).collect();
+        ordered.sort_by_key(|&index| self.state.subagents[index].state != SubagentRunState::Running);
+
+        for (idx, index) in ordered.into_iter().take(shown_count).enumerate() {
+            let row = Rect {
+                x: area.x,
+                y: area.y + idx as u16,
+                width: area.width,
+                height: 1,
+            };
+            self.render_subagent_row(frame, row, &self.state.subagents[index]);
+            self.subagent_rows.push((row, self.state.subagents[index].id.clone()));
+        }
+
+        if overflow {
+            let hidden = total - shown_count;
+            let row = Rect {
+                x: area.x,
+                y: area.y + shown_count as u16,
+                width: area.width,
+                height: 1,
+            };
+            let label = if hidden == 1 {
+                "  … +1 more subagent".to_owned()
+            } else {
+                format!("  … +{hidden} more subagents")
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                row,
+            );
+        }
+    }
+
+    fn render_subagent_row(&self, frame: &mut Frame, area: Rect, subagent: &SubagentView) {
+        let status_span = self.subagent_status_span(subagent.state);
+        let status_width = status_span.content.width() as u16;
+        let [left, right] = Layout::horizontal([
+            Constraint::Min(0),
+            Constraint::Max(status_width.saturating_add(1)),
+        ])
+        .areas(area);
+
+        let mut left_line = subagent_label_line(subagent);
+        if self.subagents.is_some() {
+            left_line.spans.push(Span::styled(
+                "  · click to open",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let right_line = Line::from(vec![status_span]).alignment(Alignment::Right);
+
+        frame.render_widget(Paragraph::new(left_line), left);
+        frame.render_widget(Paragraph::new(right_line), right);
+    }
+
+    /// `Completed` and `Cancelled` are reserved: the manager reports settled
+    /// work as `Idle` today, but both states are part of the wire protocol and
+    /// already have a row style so a future producer needs no UI change.
+    fn subagent_status_span(&self, state: SubagentRunState) -> Span<'static> {
+        match state {
+            SubagentRunState::Running => Span::styled(
+                format!("{} running...", SPINNER[self.spinner]),
+                Style::default().fg(Color::Cyan),
+            ),
+            SubagentRunState::Idle => Span::styled("idle", Style::default().fg(Color::Green)),
+            SubagentRunState::Completed => Span::styled("done", Style::default().fg(Color::Green)),
+            SubagentRunState::Error => Span::styled(
+                "error",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            SubagentRunState::Cancelled => {
+                Span::styled("cancelled", Style::default().fg(Color::DarkGray))
+            }
+        }
+    }
+}
+
+fn subagent_label_line(subagent: &SubagentView) -> Line<'static> {
+    let muted = Style::default().fg(Color::DarkGray);
+    let mut spans = vec![
+        Span::styled("- ", muted),
+        Span::raw(subagent.name.clone()),
+    ];
+
+    if !subagent.model.is_empty() {
+        let model_tag = match &subagent.thinking_effort {
+            Some(effort) if !effort.is_empty() => format!(" ({} · {effort})", subagent.model),
+            _ => format!(" ({})", subagent.model),
+        };
+        spans.push(Span::styled(model_tag, muted));
+    }
+
+    if let Some(detail) = &subagent.detail {
+        let trimmed = detail.trim();
+        if !trimmed.is_empty() {
+            spans.push(Span::styled(format!(" · {trimmed}"), muted));
+        }
+    }
+
+    Line::from(spans)
 }
 
 /// The remaining-context bar: ten cells, the filled share as solid blocks and

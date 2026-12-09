@@ -29,6 +29,7 @@ fn applied_result(
             "applied": true,
         })),
         summary: None,
+        images: Vec::new(),
     }
 }
 
@@ -177,6 +178,7 @@ fn edit_presenter_reports_an_unapplied_edit_as_a_failure() {
             "applied": false,
         })),
         summary: None,
+        images: Vec::new(),
     };
 
     let presentation = EditPresenter.completed(&call, &result);
@@ -209,6 +211,7 @@ fn edit_presenter_counts_the_candidates_of_an_ambiguous_edit() {
             "applied": false,
         })),
         summary: None,
+        images: Vec::new(),
     };
 
     let presentation = EditPresenter.completed(&call, &result);
@@ -231,6 +234,7 @@ fn edit_presenter_names_a_missing_file() {
         id: call.id.clone(),
         outcome: ToolCallOutcome::Success(json!({"status": "FileNotFound", "applied": false})),
         summary: None,
+        images: Vec::new(),
     };
 
     let presentation = EditPresenter.completed(&call, &result);

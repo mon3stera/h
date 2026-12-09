@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     fs::{self, File},
-    io::{AsyncBufReadExt, AsyncSeekExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader},
 };
+
+use crate::input::{Image, MAX_IMAGE_BYTES};
 
 use super::{
     DisplayBlock, Presentation, Presenter, Summary, ToolCall, ToolCallOutcome, ToolCallResult,
@@ -31,6 +33,14 @@ pub struct ReadFileToolArgs {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ReadImageInfo {
+    pub(super) media_type: String,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ReadFileToolOutput {
     pub(super) content: String,
     pub(super) start_line: usize,
@@ -42,6 +52,8 @@ pub struct ReadFileToolOutput {
     pub(super) next_offset: Option<usize>,
     pub(super) truncated_lines: usize,
     pub(super) truncated_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) image: Option<ReadImageInfo>,
 }
 
 pub struct ReadFileTool {
@@ -49,9 +61,18 @@ pub struct ReadFileTool {
 }
 
 #[derive(Deserialize)]
+struct ReadImageSummary {
+    media_type: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize)]
 struct ReadSummary {
     path: String,
     lines: usize,
+    #[serde(default)]
+    image: Option<ReadImageSummary>,
 }
 
 impl ReadFileTool {
@@ -127,6 +148,7 @@ async fn read_indexed_range(
             next_offset: None,
             truncated_lines: 0,
             truncated_bytes: 0,
+            image: None,
         });
     }
 
@@ -189,7 +211,35 @@ async fn read_indexed_range(
         next_offset,
         truncated_lines,
         truncated_bytes: source.len().saturating_sub(page_end),
+        image: None,
     })
+}
+
+async fn read_image_if_supported(path: &Path) -> anyhow::Result<Option<Image>> {
+    let mut file = File::open(path).await?;
+    let mut header = [0_u8; 16];
+    let mut read = 0_usize;
+    while read < header.len() {
+        let n = file.read(&mut header[read..]).await?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+
+    if Image::sniff_media_type(&header[..read]).is_none() {
+        return Ok(None);
+    }
+
+    let metadata = file.metadata().await?;
+    anyhow::ensure!(
+        metadata.len() <= MAX_IMAGE_BYTES as u64,
+        "image exceeds the {} byte limit",
+        MAX_IMAGE_BYTES
+    );
+
+    let bytes = fs::read(path).await?;
+    Image::from_bytes(&bytes)
 }
 
 fn char_prefix_len(content: &str, max_chars: usize) -> usize {
@@ -289,7 +339,7 @@ impl TypedTool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "read a file page with at most 500 lines and 16384 characters; line ranges are 1-based and inclusive, offset is a zero-based byte position within start_line, and next_start_line/next_offset continue truncated output"
+        "read a text file page (at most 500 lines and 16384 characters; line ranges are 1-based and inclusive, offset is a zero-based byte position within start_line, and next_start_line/next_offset continue truncated output) or an image file (PNG, JPEG, WebP, GIF)"
     }
 
     async fn call(&self, arguments: Self::Arguments) -> anyhow::Result<ToolOutput<Self::Output>> {
@@ -303,16 +353,49 @@ impl TypedTool for ReadFileTool {
             );
         }
 
+        let path = Path::new(&arguments.path);
+        if let Some(image) = read_image_if_supported(path).await? {
+            let info = ReadImageInfo {
+                media_type: image.media_type().to_owned(),
+                width: image.width(),
+                height: image.height(),
+                bytes: image.byte_len(),
+            };
+            let summary = Summary::new(
+                SUMMARY_VERSION,
+                serde_json::json!({
+                    "path": arguments.path,
+                    "lines": 0,
+                    "image": {
+                        "media_type": info.media_type,
+                        "width": info.width,
+                        "height": info.height,
+                    },
+                }),
+            );
+            let output = ReadFileToolOutput {
+                content: String::new(),
+                start_line: 1,
+                end_line: None,
+                total_lines: None,
+                has_more: false,
+                offset: 0,
+                next_start_line: None,
+                next_offset: None,
+                truncated_lines: 0,
+                truncated_bytes: 0,
+                image: Some(info),
+            };
+            return Ok(ToolOutput::new(output)
+                .with_summary(summary)
+                .with_image(image));
+        }
+
         let max_end = start_line.saturating_add(MAX_READ_LINES - 1);
         let requested_end = arguments.end_line.unwrap_or(max_end).min(max_end);
         let offset = arguments.offset.unwrap_or(0);
         let output = self
-            .read_range(
-                Path::new(&arguments.path),
-                start_line,
-                requested_end,
-                offset,
-            )
+            .read_range(path, start_line, requested_end, offset)
             .await?;
         let lines = output.end_line.map_or(0, |end_line| {
             end_line
@@ -334,6 +417,13 @@ impl TypedTool for ReadFileTool {
     fn compact(&self, summary: &Summary) -> anyhow::Result<Option<String>> {
         let summary = summary.deserialize::<ReadSummary>(SUMMARY_VERSION)?;
 
+        if let Some(image) = summary.image {
+            return Ok(Some(format!(
+                "Read image ({} {}x{}) from {:?}.",
+                image.media_type, image.width, image.height, summary.path
+            )));
+        }
+
         Ok(Some(format!(
             "Read {} lines from {:?}.",
             summary.lines, summary.path
@@ -343,6 +433,8 @@ impl TypedTool for ReadFileTool {
 
 pub struct ReadFilePresenter;
 
+const READ_VERBOSE_PREVIEW_LINES: usize = 20;
+
 impl Presenter for ReadFilePresenter {
     fn completed(&self, call: &ToolCall, result: &ToolCallResult) -> Presentation {
         let path = call
@@ -351,13 +443,60 @@ impl Presenter for ReadFilePresenter {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        let (status, blocks) = match &result.outcome {
-            ToolCallOutcome::Success(_) => (ToolCallStatus::Succeeded, Vec::new()),
+        let (status, blocks, detail_blocks) = match &result.outcome {
+            ToolCallOutcome::Success(output) => {
+                let mut detail_blocks = Vec::new();
+                if let Some(image) = output.get("image") {
+                    let media_type = image
+                        .get("media_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image");
+                    let width = image.get("width").and_then(Value::as_u64).unwrap_or(0);
+                    let height = image.get("height").and_then(Value::as_u64).unwrap_or(0);
+                    let bytes = image.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                    detail_blocks.push(DisplayBlock::Summary(format!(
+                        "Image: {media_type} {width}x{height} ({})",
+                        format_byte_size(bytes)
+                    )));
+                }
+                let start_line = output
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(1);
+                let end_line = output
+                    .get("end_line")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok());
+
+                if let Some(end_line) = end_line {
+                    detail_blocks.push(DisplayBlock::Summary(format!(
+                        "Lines {start_line}-{end_line}"
+                    )));
+                }
+
+                if let Some(content) = output.get("content").and_then(Value::as_str)
+                    && !content.is_empty()
+                {
+                    let total = content.lines().count();
+                    let visible = total.clamp(1, READ_VERBOSE_PREVIEW_LINES);
+                    detail_blocks.push(DisplayBlock::CodeBlock {
+                        language: None,
+                        content: content.to_owned(),
+                        truncated_lines: visible,
+                        show_line_numbers: true,
+                        start_line_number: start_line,
+                    });
+                }
+
+                (ToolCallStatus::Succeeded, Vec::new(), detail_blocks)
+            }
             ToolCallOutcome::Failure { message } => (
                 ToolCallStatus::Failed {
                     message: message.clone(),
                 },
                 vec![DisplayBlock::Summary("Failed to read file".to_owned())],
+                Vec::new(),
             ),
         };
 
@@ -368,6 +507,7 @@ impl Presenter for ReadFilePresenter {
             target: path,
             status,
             blocks,
+            detail_blocks,
         }
     }
 
@@ -385,6 +525,19 @@ impl Presenter for ReadFilePresenter {
             target: path,
             status: ToolCallStatus::Running,
             blocks: Vec::new(),
+            detail_blocks: Vec::new(),
         }
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
     }
 }

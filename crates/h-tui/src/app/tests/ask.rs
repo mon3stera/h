@@ -111,7 +111,7 @@ async fn escape_cancels_the_turn_and_drops_the_pending_question() {
         app.is_asking(),
         "the reply stays alive until cancellation lands"
     );
-    assert_eq!(received.recv().await, Some(AgentCommand::Cancel));
+    assert!(matches!(received.recv().await, Some(AgentCommand::Cancel)));
 
     app.handle_agent_event(AgentViewEvent::TurnFinished {
         completed: false,

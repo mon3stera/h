@@ -158,7 +158,7 @@ impl Presenter for WriteFilePresenter {
             "Wrote"
         };
 
-        let (status, blocks) = match &result.outcome {
+        let (status, blocks, detail_blocks) = match &result.outcome {
             ToolCallOutcome::Success(output) => {
                 let start_line = output
                     .get("start_line")
@@ -177,10 +177,8 @@ impl Presenter for WriteFilePresenter {
 
                 (
                     ToolCallStatus::Succeeded,
-                    vec![
-                        DisplayBlock::Summary(format!("{action} {lines_cnt} lines")),
-                        DisplayBlock::Diff { lines },
-                    ],
+                    vec![DisplayBlock::Summary(format!("{action} {lines_cnt} lines"))],
+                    vec![DisplayBlock::Diff { lines }],
                 )
             }
             ToolCallOutcome::Failure { message } => (
@@ -188,6 +186,7 @@ impl Presenter for WriteFilePresenter {
                     message: message.clone(),
                 },
                 vec![DisplayBlock::Summary("Failed to write file".to_owned())],
+                Vec::new(),
             ),
         };
 
@@ -198,6 +197,7 @@ impl Presenter for WriteFilePresenter {
             target: path,
             status,
             blocks,
+            detail_blocks,
         }
     }
 
@@ -215,6 +215,7 @@ impl Presenter for WriteFilePresenter {
             target: path,
             status: ToolCallStatus::Running,
             blocks: Vec::new(),
+            detail_blocks: Vec::new(),
         }
     }
 }

@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use h_core::{
     config::ReasoningEffort,
     context::DEFAULT_TOOL_SUMMARY_TURN_INTERVAL,
-    provider::{Identity, Protocol},
+    model::{Identity, Protocol},
 };
 use serde::Deserialize;
 use tokio::fs;
@@ -72,6 +72,10 @@ pub struct Config {
     profiles: BTreeMap<String, ProfileConfig>,
     #[serde(default)]
     mcp: h_mcp::Config,
+    #[serde(default)]
+    context: h_magic_context::ContextBudgetConfig,
+    #[serde(default)]
+    memory: h_magic_context::MemoryConfig,
     /// The `--profile` override, applied after parsing.
     #[serde(skip)]
     selected: Option<String>,
@@ -195,6 +199,13 @@ impl Config {
 
     pub fn mcp(&self) -> &h_mcp::Config {
         &self.mcp
+    }
+
+    pub fn magic_context(&self) -> h_magic_context::MagicContextConfig {
+        h_magic_context::MagicContextConfig {
+            context: self.context.clone(),
+            memory: self.memory.clone(),
+        }
     }
 }
 
@@ -725,5 +736,43 @@ bearer_token = "secret"
         let error = parse_error(&source);
 
         assert!(error.contains("mcp.servers.search.command must not be empty"));
+    }
+
+    #[test]
+    fn parses_optional_context_and_memory_configuration() {
+        let source = format!(
+            "{VALID}\n\
+             [context]\n\
+             compartment_budget_tokens = 32000\n\
+             \n\
+             [memory]\n\
+             alpha = 0.5\n\
+             inject_token_budget = 3000\n\
+             \n\
+             [memory.embedding]\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             api_key = \"emb-key\"\n\
+             model = \"text-embedding-3-small\"\n\
+             dimensions = 1536\n\
+             \n\
+             [memory.rerank]\n\
+             base_url = \"https://api.siliconflow.cn/v1\"\n\
+             api_key = \"rr-key\"\n\
+             model = \"BAAI/bge-reranker-v2-m3\"\n\
+             \n\
+             [memory.dreamer]\n\
+             idle_minutes = 10\n\
+             max_turns = 15\n"
+        );
+        let config = Config::parse(&source).unwrap();
+        let magic = config.magic_context();
+
+        assert_eq!(magic.context.compartment_budget_tokens, 32_000);
+        assert!((magic.memory.alpha - 0.5).abs() < 1e-9);
+        assert_eq!(magic.memory.inject_token_budget, 3_000);
+        assert_eq!(magic.memory.embedding.as_ref().unwrap().dimensions, 1536);
+        assert_eq!(magic.memory.rerank.as_ref().unwrap().top_n, 10);
+        assert_eq!(magic.memory.dreamer.idle_minutes, 10);
+        assert_eq!(magic.memory.dreamer.max_turns, 15);
     }
 }

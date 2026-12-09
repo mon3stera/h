@@ -161,9 +161,9 @@ mod tests {
     use super::*;
     use crate::{
         context::Message,
-        event::{CompletedReason, ProviderSignal},
+        event::{CompletedReason, ModelSignal},
         loop_plugin::{AgentLoopPlugin, LoopCommands, LoopDone, LoopParams, LoopStart},
-        provider::Provider,
+        model::Model,
         tool::{ToolDefinition, ToolSink},
     };
 
@@ -193,8 +193,8 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl Provider for TwoRoundProvider {
-        fn model(&self) -> &str {
+    impl Model for TwoRoundProvider {
+        fn name(&self) -> &str {
             "test-model"
         }
 
@@ -209,21 +209,21 @@ mod tests {
         async fn stream(
             &self,
             _input: &[Message],
-        ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+        ) -> anyhow::Result<crate::model::ModelEventStream> {
             let request = self.requests.fetch_add(1, Ordering::SeqCst);
             let signals = if request == 0 {
                 vec![
-                    ProviderSignal::TextDelta("I will inspect the tools.".to_owned()),
-                    ProviderSignal::Completed {
+                    ModelSignal::TextDelta("I will inspect the tools.".to_owned()),
+                    ModelSignal::Completed {
                         reason: CompletedReason::NeedCall,
                         usage: None,
                     },
                 ]
             } else {
                 vec![
-                    ProviderSignal::TextDelta("The available ".to_owned()),
-                    ProviderSignal::TextDelta("tools are ...".to_owned()),
-                    ProviderSignal::Completed {
+                    ModelSignal::TextDelta("The available ".to_owned()),
+                    ModelSignal::TextDelta("tools are ...".to_owned()),
+                    ModelSignal::Completed {
                         reason: CompletedReason::Final,
                         usage: None,
                     },
@@ -235,8 +235,8 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl Provider for FailingProvider {
-        fn model(&self) -> &str {
+    impl Model for FailingProvider {
+        fn name(&self) -> &str {
             "test-model"
         }
 
@@ -251,12 +251,12 @@ mod tests {
         async fn stream(
             &self,
             _input: &[Message],
-        ) -> anyhow::Result<crate::provider::ProviderEventStream> {
+        ) -> anyhow::Result<crate::model::ModelEventStream> {
             Err(anyhow::anyhow!("upstream boom"))
         }
     }
 
-    async fn run_headless_session<P: Provider>(
+    async fn run_headless_session<P: Model>(
         provider: P,
         prompt: &str,
         archive_dir: Option<PathBuf>,

@@ -12,6 +12,7 @@ use super::*;
 mod ask;
 mod keys;
 mod status;
+mod tabs;
 mod view;
 
 fn app_with_size(width: u16, height: u16) -> (App, Terminal<TestBackend>) {

@@ -19,12 +19,14 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{Context, Message, SessionTotals, ToolCompaction};
-use crate::provider::Identity;
+use crate::model::Identity;
 
 /// The bulk of an archived session: everything needed to replay it.
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct PersistHistories {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<String>,
     pub(super) histories: Vec<Message>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) token_count: Option<usize>,
@@ -53,6 +55,8 @@ pub struct SessionMeta {
     pub id: String,
     pub last_modified: DateTime<Utc>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
     /// The upstream that recorded this session; absent only for archives
     /// written before identity tracking existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +165,7 @@ impl Context {
     fn to_persist_histories(&self) -> PersistHistories {
         PersistHistories {
             id: self.id.clone(),
+            forked_from: self.forked_from.clone(),
             histories: self.histories.clone(),
             token_count: self.token_count,
             tool_compaction: self.tool_compaction.clone(),
@@ -172,6 +177,7 @@ impl Context {
     fn to_meta(&self) -> SessionMeta {
         SessionMeta {
             id: self.id.clone(),
+            forked_from: self.forked_from.clone(),
             last_modified: Utc::now(),
             title: self.title(),
             identity: self.identity.clone(),
@@ -231,6 +237,7 @@ impl Context {
 
         Ok(Self {
             id: deserialized.id,
+            forked_from: deserialized.forked_from,
             buf: String::new(),
             histories: deserialized.histories,
             token_count: deserialized.token_count,

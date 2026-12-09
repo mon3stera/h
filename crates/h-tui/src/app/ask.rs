@@ -34,6 +34,7 @@ impl App {
     /// answer it did not think of.
     pub(super) fn begin_ask(&mut self, request: Request) {
         let Request::Ask { question, reply } = request;
+        self.tabs.show_main();
 
         let mut items = question
             .options

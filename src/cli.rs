@@ -2,7 +2,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use h_core::{
     context::{SessionMeta, list_sessions},
-    provider::Identity,
+    model::Identity,
 };
 use h_tui::resume::{ResumeEntry, pick_session};
 
@@ -45,12 +45,26 @@ pub struct Args {
 pub enum Command {
     /// Serve a JSON-RPC API over stdio for IDE integration.
     Serve(ServeArgs),
+    /// Run background Dreamer verification and fact promotion now.
+    Dream(DreamArgs),
 }
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
     /// The profile new sessions default to. A session may override this per
     /// create request.
+    #[arg(long, value_name = "PROFILE", value_parser = non_blank)]
+    pub profile: Option<String>,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct DreamArgs {
+    /// Specific session id to dream; when omitted, sweeps all non-running
+    /// sessions that have pending facts or stale signals.
+    #[arg(long, value_name = "SESSION_ID", value_parser = non_blank)]
+    pub session: Option<String>,
+
+    /// Profile whose model / compact_model Dreamer uses.
     #[arg(long, value_name = "PROFILE", value_parser = non_blank)]
     pub profile: Option<String>,
 }
@@ -85,7 +99,11 @@ async fn collect_resume_entries(
         .into_iter()
         .map(|session| ResumeEntry {
             id: session.id,
-            title: session.title,
+            title: if session.forked_from.is_some() {
+                format!("[fork] {}", session.title)
+            } else {
+                session.title
+            },
             // A clock that jumped backwards should read as brand new, not fail.
             duration: (now - session.last_modified).to_std().unwrap_or_default(),
         })
@@ -167,7 +185,7 @@ pub async fn resolve_session(args: &Args) -> anyhow::Result<Session> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use h_core::provider::Protocol;
+    use h_core::model::Protocol;
 
     use super::*;
 
@@ -335,6 +353,7 @@ mod tests {
             id: id.to_owned(),
             last_modified: Utc::now(),
             title: title.to_owned(),
+            forked_from: None,
             identity,
         }
     }
@@ -383,5 +402,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["same", "trailing-slash"]
         );
+    }
+
+    #[test]
+    fn parses_dream_subcommand_arguments() {
+        let args = Args::try_parse_from([
+            "h",
+            "dream",
+            "--session",
+            "sess-42",
+            "--profile",
+            "deepseek",
+        ])
+        .unwrap();
+
+        match args.command {
+            Some(Command::Dream(dream)) => {
+                assert_eq!(dream.session.as_deref(), Some("sess-42"));
+                assert_eq!(dream.profile.as_deref(), Some("deepseek"));
+            }
+            other => panic!("expected dream subcommand, got {other:?}"),
+        }
     }
 }

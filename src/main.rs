@@ -8,15 +8,17 @@ use h_core::{
     headless::{HeadlessPlugin, HeadlessResult},
     interaction::{Bridge, Request},
     loop_plugin::{
-        AgentLoopPlugin, LoopBootstrap, LoopCommands, LoopParams, LoopStart, SessionInfo,
+        AgentLoopPlugin, LoopBootstrap, LoopCommandSender, LoopCommands, LoopParams, LoopStart,
+        SessionInfo,
+    },
+    model::{
+        LlmService, ModelLlmRuntime,
+        anthropic::{AnthropicModel, AnthropicModelConfig},
+        openai::{OpenAIModel, OpenAIModelConfig, supports_prompt_cache_key},
     },
     plugin::{
         CoreToolsPlugin, HarnessPromptPlugin, InstructionsPlugin, PromptSink, SkillsPlugin,
         WorkspacePlugin,
-    },
-    provider::{
-        anthropic::{AnthropicProvider, AnthropicProviderConfig},
-        openai::{OpenAIProvider, OpenAIProviderConfig, supports_prompt_cache_key},
     },
     tool::ToolSink,
 };
@@ -26,7 +28,7 @@ mod bootstrap;
 mod cli;
 mod config;
 mod logger;
-mod provider;
+mod model;
 mod serve;
 
 use bootstrap::Bootstrap;
@@ -39,8 +41,11 @@ async fn main() -> anyhow::Result<()> {
 
     let mut args = cli::Args::parse();
 
-    if let Some(cli::Command::Serve(serve_args)) = args.command.take() {
-        return serve::run(serve_args).await;
+    if let Some(command) = args.command.take() {
+        return match command {
+            cli::Command::Serve(serve_args) => serve::run(serve_args).await,
+            cli::Command::Dream(dream_args) => run_dream(dream_args).await,
+        };
     }
 
     let (prompt, bootstrap) = (args.prompt.take(), Bootstrap::from(args.instruction.take()));
@@ -159,23 +164,67 @@ async fn run_prompt(
     Ok(())
 }
 
+async fn run_dream(args: cli::DreamArgs) -> anyhow::Result<()> {
+    let SelectedProfile {
+        llm_service,
+        magic_context_config,
+        ..
+    } = select_profile(args.profile.as_deref()).await?;
+
+    let db = h_magic_context::Db::open(magic_context_config.memory.resolved_db_path())?;
+    let recall =
+        h_magic_context::RecallEngine::new(db.clone(), magic_context_config.memory.clone())?;
+    let runner = h_magic_context::dreamer::DreamerRunner::new(
+        db,
+        recall,
+        llm_service,
+        magic_context_config.memory.dreamer,
+    );
+
+    let reports = match args.session {
+        Some(session_id) => {
+            let cwd = std::env::current_dir()?;
+            let scope_path = h_magic_context::scope::resolve_scope_path(&cwd)?;
+            vec![runner.dream_session(&session_id, &scope_path).await?]
+        }
+        None => runner.sweep_idle_sessions(false).await?,
+    };
+
+    let mut stdout = std::io::stdout().lock();
+    if reports.is_empty() {
+        writeln!(stdout, "No pending sessions to dream.")?;
+    } else {
+        for report in reports {
+            match report.skipped_reason {
+                Some(reason) => writeln!(stdout, "[{}] skipped ({reason})", report.session_id)?,
+                None => writeln!(stdout, "[{}] {}", report.session_id, report.summary)?,
+            }
+        }
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
 /// The provider and loop parameters selected from the configuration, before
 /// any kernel exists.
 struct SelectedProfile {
-    provider: provider::Client,
+    provider: model::Client,
+    llm_service: LlmService,
     context_window: usize,
     auto_compact_token_limit: usize,
     tool_summary_turn_interval: std::num::NonZeroUsize,
     mcp_config: h_mcp::Config,
+    magic_context_config: h_magic_context::MagicContextConfig,
 }
 
 async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile> {
     let mut config = Config::load().await?;
     config.select(profile)?;
+    let aux_model = config.compact_model().map(str::to_owned);
 
-    let (provider, provider_name) = match config.profile() {
+    let (provider, llm_service, provider_name) = match config.profile() {
         ProfileConfig::OpenAI(openai) => {
-            let mut openai_config = OpenAIProviderConfig::new(
+            let mut openai_config = OpenAIModelConfig::new(
                 openai.base_url(),
                 openai.bearer_token(),
                 config.model(),
@@ -188,13 +237,18 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
                 openai_config = openai_config.with_compact_model(compact_model);
             }
 
+            let runtime_model =
+                model::Client::OpenAI(OpenAIModel::from_config(openai_config.clone()));
             (
-                provider::Client::OpenAI(OpenAIProvider::from_config(openai_config)),
+                model::Client::OpenAI(OpenAIModel::from_config(openai_config)),
+                LlmService(Arc::new(
+                    ModelLlmRuntime::new(runtime_model).with_aux_model(aux_model),
+                )),
                 openai.name().to_owned(),
             )
         }
         ProfileConfig::Anthropic(anthropic) => {
-            let mut anthropic_config = AnthropicProviderConfig::new(
+            let mut anthropic_config = AnthropicModelConfig::new(
                 anthropic.base_url(),
                 anthropic.api_key().map(str::to_owned),
                 anthropic.auth_token().map(str::to_owned),
@@ -205,8 +259,13 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
                 anthropic_config = anthropic_config.with_compact_model(compact_model);
             }
 
+            let runtime_model =
+                model::Client::Anthropic(AnthropicModel::from_config(anthropic_config.clone())?);
             (
-                provider::Client::Anthropic(AnthropicProvider::from_config(anthropic_config)?),
+                model::Client::Anthropic(AnthropicModel::from_config(anthropic_config)?),
+                LlmService(Arc::new(
+                    ModelLlmRuntime::new(runtime_model).with_aux_model(aux_model),
+                )),
                 anthropic.name().to_owned(),
             )
         }
@@ -214,10 +273,12 @@ async fn select_profile(profile: Option<&str>) -> anyhow::Result<SelectedProfile
 
     let selected = SelectedProfile {
         provider,
+        llm_service,
         context_window: config.context_window(),
         auto_compact_token_limit: config.auto_compact_token_limit(),
         tool_summary_turn_interval: config.tool_summary_turn_interval(),
         mcp_config: config.mcp().clone(),
+        magic_context_config: config.magic_context(),
     };
 
     tracing::info!(
@@ -251,6 +312,8 @@ struct ToolKernel {
 async fn build_tool_kernel(
     bridge: Bridge,
     mcp_config: h_mcp::Config,
+    magic_context_config: h_magic_context::MagicContextConfig,
+    llm_service: LlmService,
     default_prompts: bool,
 ) -> anyhow::Result<ToolKernel> {
     let kernel = Kernel::new();
@@ -262,14 +325,18 @@ async fn build_tool_kernel(
     root.provide(Arc::new(prompts.clone())).await;
     root.provide(Arc::new(bridge)).await;
     root.provide(Arc::new(mcp_config)).await;
+    root.provide(Arc::new(llm_service)).await;
 
     // Tool and prompt plugins contribute into their sinks; the MCP plugin also
     // starts its servers. A failing plugin fails its fiber; disposal closes
     // whatever the earlier plugins already started.
     let mut fibers = vec![
         root.register(CoreToolsPlugin),
-        root.register(h_memory::MemoryPlugin),
+        root.register(h_magic_context::MagicContextPlugin::new(
+            magic_context_config,
+        )),
         root.register(h_mcp::McpPlugin),
+        root.register(h_subagent::SubagentPlugin),
     ];
 
     if default_prompts {
@@ -353,15 +420,23 @@ pub(crate) async fn build_session(
 
     let SelectedProfile {
         provider,
+        llm_service,
         context_window,
         auto_compact_token_limit,
         tool_summary_turn_interval,
         mcp_config,
+        magic_context_config,
     } = select_profile(profile).await?;
 
     let default_prompts = id.is_none() && matches!(bootstrap, Bootstrap::Default);
-    let ToolKernel { kernel, prompts } =
-        build_tool_kernel(bridge, mcp_config, default_prompts).await?;
+    let ToolKernel { kernel, prompts } = build_tool_kernel(
+        bridge,
+        mcp_config,
+        magic_context_config,
+        llm_service,
+        default_prompts,
+    )
+    .await?;
 
     let (command_tx, command_rx) = mpsc::channel::<AgentCommand>(8);
     let (start_tx, start_rx) = oneshot::channel();
@@ -371,6 +446,8 @@ pub(crate) async fn build_session(
 
     let root = kernel.root_ctx();
 
+    root.provide(Arc::new(LoopCommandSender::from_sender(&command_tx)))
+        .await;
     root.provide(Arc::new(LoopCommands(Arc::new(tokio::sync::Mutex::new(
         Some(command_rx),
     )))))
@@ -380,8 +457,11 @@ pub(crate) async fn build_session(
     )))))
     .await;
 
-    let bootstrap_fn: LoopBootstrap<provider::Client> =
-        Box::new(move |agent| Box::pin(bootstrap_agent(agent, prompts, id, bootstrap)));
+    let report_context_breakdown = matches!(frontend, Frontend::Tui);
+    let bootstrap_fn: LoopBootstrap<model::Client> = Box::new(move |agent| {
+        agent.with_context_breakdown(report_context_breakdown);
+        Box::pin(bootstrap_agent(agent, prompts, id, bootstrap))
+    });
 
     let loop_fiber = root.register(AgentLoopPlugin::new(
         provider,
@@ -495,7 +575,7 @@ pub(crate) async fn build_session(
 /// The session bootstrap: resume, or seed the system prompt from the
 /// plugin-contributed fragments, global prompts, skills, and the workspace.
 async fn bootstrap_agent(
-    agent: &mut Agent<provider::Client>,
+    agent: &mut Agent<model::Client>,
     prompts: PromptSink,
     id: Option<String>,
     bootstrap: Bootstrap,

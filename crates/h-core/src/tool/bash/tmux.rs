@@ -22,7 +22,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{BashToolArgs, BashToolOutput};
+use super::{
+    BashToolArgs, BashToolOutput, STREAM_WINDOW_LINES,
+    terminal::{TerminalOutput, plain_text},
+};
+use crate::tool::ToolProgressReporter;
 
 const TMUX_HISTORY_LIMIT: &str = "100000";
 pub(super) const TMUX_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -304,7 +308,7 @@ impl TmuxBashTool {
         Ok(())
     }
 
-    async fn read_new(session: &mut TmuxSession) -> anyhow::Result<String> {
+    async fn read_new(session: &mut TmuxSession) -> anyhow::Result<Vec<u8>> {
         let mut file = OpenOptions::new()
             .read(true)
             .open(&session.history_file)
@@ -316,8 +320,7 @@ impl TmuxBashTool {
         file.read_to_end(&mut content).await?;
         session.offset = session.offset.saturating_add(content.len() as u64);
 
-        let content = strip_ansi_escapes::strip(content);
-        Ok(String::from_utf8_lossy(&content).into_owned())
+        Ok(content)
     }
 
     pub(super) async fn run_background(
@@ -412,11 +415,15 @@ impl TmuxBashTool {
             return Ok(BashToolOutput::NoBusyCommand);
         }
 
-        let output = Self::read_new(&mut session).await?;
+        let output = plain_text(&Self::read_new(&mut session).await?);
         Ok(BashToolOutput::Output { output, path: None })
     }
 
-    pub(super) async fn wait(&self, session_id: String) -> anyhow::Result<BashToolOutput> {
+    pub(super) async fn wait(
+        &self,
+        session_id: String,
+        progress: &ToolProgressReporter,
+    ) -> anyhow::Result<BashToolOutput> {
         let Some(session) = self.session(&session_id) else {
             return Ok(BashToolOutput::SessionNotExist);
         };
@@ -426,12 +433,39 @@ impl TmuxBashTool {
             return Ok(BashToolOutput::NoBusyCommand);
         }
 
-        self.wait_for_completion(&session).await?;
+        // Preserve the original bytes until the preview has applied cursor
+        // movement and line erases. The pane log remains an unmodified stream.
+        let mut output = TerminalOutput::new(usize::MAX);
 
-        let output = Self::read_new(&mut session).await?;
+        while !self.command_done(&session).await? {
+            let chunk = Self::read_new(&mut session).await?;
+            if !chunk.is_empty() {
+                output.push_bytes(&chunk);
+                if let Some(snapshot) = output.snapshot(STREAM_WINDOW_LINES) {
+                    progress.report(snapshot);
+                }
+            }
+            sleep(TMUX_POLL_INTERVAL).await;
+        }
+
+        // Completion is signalled from the pane after the command returns.
+        // Give pipe-pane one scheduling interval to flush the preceding bytes.
+        sleep(TMUX_POLL_INTERVAL).await;
+
+        let tail = Self::read_new(&mut session).await?;
+        if !tail.is_empty() {
+            output.push_bytes(&tail);
+            if let Some(snapshot) = output.snapshot(STREAM_WINDOW_LINES) {
+                progress.report(snapshot);
+            }
+        }
+
         session.active = false;
         session.marker = None;
-        Ok(BashToolOutput::Output { output, path: None })
+        Ok(BashToolOutput::Output {
+            output: output.into_text(),
+            path: None,
+        })
     }
 
     pub(super) async fn terminate(&self, session_id: String) -> anyhow::Result<BashToolOutput> {
@@ -526,7 +560,11 @@ impl TmuxBashTool {
         }
     }
 
-    pub(super) async fn call(&self, args: BashToolArgs) -> anyhow::Result<BashToolOutput> {
+    pub(super) async fn call(
+        &self,
+        args: BashToolArgs,
+        progress: &ToolProgressReporter,
+    ) -> anyhow::Result<BashToolOutput> {
         match args {
             BashToolArgs::RunBackground {
                 command,
@@ -535,7 +573,7 @@ impl TmuxBashTool {
             BashToolArgs::LogFilePath { session_id } => Ok(self.log_path(session_id).await),
             BashToolArgs::Send { session_id, input } => self.send(session_id, input).await,
             BashToolArgs::View { session_id } => self.view(session_id).await,
-            BashToolArgs::Wait { session_id } => self.wait(session_id).await,
+            BashToolArgs::Wait { session_id } => self.wait(session_id, progress).await,
             BashToolArgs::Terminate { session_id } => self.terminate(session_id).await,
             BashToolArgs::RunBlocking { .. } => unreachable!("blocking calls bypass the backend"),
         }

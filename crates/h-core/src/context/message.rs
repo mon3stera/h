@@ -3,7 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{input::UserInput, provider::Compaction, tool::Summary};
+use crate::{
+    input::{Image, UserInput},
+    model::Compaction,
+    tool::Summary,
+};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SearchStatus {
@@ -152,6 +156,8 @@ pub enum Message {
         output: String,
         #[serde(default)]
         summary: Option<Summary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     ToolCall {
         call_id: String,

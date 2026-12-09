@@ -54,9 +54,10 @@ struct Attachment {
 /// The prompt box.
 ///
 /// A bare Enter inserts a newline; submitting takes a modified one. Ctrl+Enter
-/// reaches us only over the kitty keyboard protocol — without it, terminals send
-/// a plain carriage return for it, indistinguishable from Enter. Alt+Enter
-/// arrives as an ESC-prefixed return, which nearly every terminal sends.
+/// and Cmd+Enter (`SUPER`/`META`) reach us over the kitty keyboard protocol —
+/// without it, terminals send a plain carriage return for them,
+/// indistinguishable from Enter. Alt+Enter arrives as an ESC-prefixed return,
+/// which nearly every terminal sends.
 pub struct Input {
     area: TextArea<'static>,
     images: Vec<Attachment>,
@@ -110,11 +111,7 @@ impl Input {
             return None;
         }
 
-        if key.code == KeyCode::Enter
-            && key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if Self::is_submit_key(key) {
             return self.take();
         }
 
@@ -165,6 +162,23 @@ impl Input {
         None
     }
 
+    pub(crate) fn is_submit_key(key: KeyEvent) -> bool {
+        key.code == KeyCode::Enter && key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META,
+        )
+    }
+
+    pub(crate) fn empty_sibling(&self) -> Self {
+        Self::new(self.picker.clone())
+    }
+
+    pub(crate) fn current(&self) -> UserInput {
+        UserInput::from_text_and_images(
+            self.text(),
+            self.images.iter().map(|attachment| attachment.image.clone()).collect(),
+        )
+    }
+
     fn cursor_at_top(&self) -> bool {
         self.area.screen_cursor().row == 0
     }
@@ -193,7 +207,7 @@ impl Input {
             return None;
         }
 
-        if !text.trim().is_empty() {
+        if !text.trim().is_empty() && h_core::command::btw_argument(&text).is_none() {
             self.remember(text);
         }
         self.show("");

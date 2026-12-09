@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    provider::Protocol,
+    model::Protocol,
     tool::{FetchTool, FileBufferStore, GrepTool, ReadFileTool, Summary, WriteFileTool},
 };
 
@@ -42,6 +42,7 @@ fn tool_result(id: &str, summary: Summary) -> Message {
         call_id: id.to_owned(),
         output: "{}".to_owned(),
         summary: Some(summary),
+        images: Vec::new(),
     }
 }
 
@@ -70,6 +71,7 @@ fn compaction(id: &str) -> Compaction {
 fn context_with_prompt(id: &str, prompt: &str) -> Context {
     Context {
         id: id.to_owned(),
+        forked_from: None,
         buf: String::new(),
         histories: vec![Message::User(prompt.into())],
         token_count: None,

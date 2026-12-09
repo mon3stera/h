@@ -1,9 +1,11 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use futures::StreamExt;
+use h_subagent::SubagentManager;
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{Event, EventStream},
+    layout::Rect,
 };
 use ratatui_image::picker::Picker;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver};
@@ -20,7 +22,9 @@ mod ask;
 mod events;
 mod keys;
 mod render;
+mod sidebar;
 mod status;
+mod tabs;
 mod terminal;
 
 #[cfg(test)]
@@ -42,6 +46,7 @@ pub async fn run(
     // What a resumed session already asked, so recall reaches back into it.
     history: Vec<String>,
     context_window: usize,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> anyhow::Result<()> {
     let (mut terminal, picker) = enter()?;
     let outcome = drive(
@@ -52,6 +57,7 @@ pub async fn run(
         &mut requests,
         history,
         context_window,
+        subagents,
     )
     .await;
 
@@ -67,9 +73,12 @@ async fn drive(
     requests: &mut Receiver<Request>,
     history: Vec<String>,
     context_window: usize,
+    subagents: Option<Arc<SubagentManager>>,
 ) -> anyhow::Result<()> {
     let mut app = App {
         context_window,
+        subagents,
+        transcript: Transcript::new(picker.clone()),
         input: Input::new(picker),
         ..App::default()
     };
@@ -107,6 +116,7 @@ async fn drive(
                     app.begin_ask(request);
                 }
             }
+            (tab, event) = app.tabs.next_update() => app.tabs.apply_updates(tab, event),
             _ = spinner.tick() => app.advance_spinner(),
         }
     }
@@ -132,9 +142,10 @@ struct App {
     /// for it, because nothing else can move until the question is settled.
     asking: Option<Asking>,
     spinner: usize,
-    /// Where the gray wave sits in the spinner word: one character turns gray
-    /// at a time, left to right, then the whole word is plain again.
+    /// Animation frame relative to the start of the main turn.
     chase: usize,
+    turn_number: usize,
+    turn_start_unit: usize,
     /// The transcript's height on the last draw, so scroll keys know the page
     /// size before the next one.
     viewport: u16,
@@ -142,4 +153,8 @@ struct App {
     /// calls set off, so this is not reset between them.
     started: Option<Instant>,
     context_window: usize,
+    show_sidebar: bool,
+    tabs: tabs::Tabs,
+    subagents: Option<Arc<SubagentManager>>,
+    subagent_rows: Vec<(Rect, String)>,
 }

@@ -14,18 +14,20 @@ use super::{
 };
 use crate::{
     context::{Message, SearchStatus},
-    event::{AgentViewEvent, CompletedReason, ProviderSignal},
+    event::{AgentViewEvent, CompletedReason, ModelSignal},
     input::UserInput,
-    pipeline::StepReport,
-    provider::Provider,
-    tool::{ToolCall, ToolCallResult},
+    model::Model,
+    pipeline::{
+        AgentTurnFinished, AgentTurnStarted, StepReport, TurnFinishedEvent, TurnLifecycleEvent,
+    },
+    tool::{ToolCall, ToolCallResult, ToolProgressReporter},
 };
 
 pub(super) const INTERRUPTED_BY_USER: &str = "interrupted by user";
 
 impl<P> Agent<P>
 where
-    P: Provider,
+    P: Model,
 {
     pub(super) fn append_prompt(&mut self, prompt: UserInput) {
         self.context.histories_mut().push(Message::User(prompt));
@@ -41,11 +43,23 @@ where
     /// the call or rewrite its arguments before that happens.
     pub(super) async fn handle_tool_call(&self, call: &ToolCall) -> ToolCallResult {
         let tool = Arc::clone(&self.tool);
+        let view_bus = self.view_bus.clone();
 
         let execute = move |call: ToolCall| {
             let tool = Arc::clone(&tool);
+            let view_bus = view_bus.clone();
 
-            async move { tool.call(&call).await }
+            async move {
+                let progress_tool = Arc::clone(&tool);
+                let progress_call = call.clone();
+                let progress = ToolProgressReporter::new(move |update| {
+                    view_bus.broadcast(AgentViewEvent::Tool(
+                        progress_tool.present_progress(&progress_call, &update),
+                    ));
+                });
+
+                tool.call_with_progress(&call, progress).await
+            }
         };
 
         match &self.ctx {
@@ -64,6 +78,7 @@ where
             call_id: call.id().as_str().to_owned(),
             output,
             summary: result.summary().cloned(),
+            images: result.images().to_vec(),
         });
 
         self.view_bus.broadcast(AgentViewEvent::Tool(
@@ -143,13 +158,13 @@ where
 
     pub(super) async fn handle_signal(
         &mut self,
-        signal: &ProviderSignal,
+        signal: &ModelSignal,
         batch: &mut ResponseBatch,
         metrics: &mut TurnMetrics,
         cancellation: &CancellationToken,
     ) -> anyhow::Result<()> {
         match signal {
-            ProviderSignal::TextDelta(delta) => {
+            ModelSignal::TextDelta(delta) => {
                 metrics.text_delta_count += 1;
                 metrics.text_delta_bytes += delta.len();
                 metrics.append_output(delta);
@@ -158,7 +173,7 @@ where
                     .broadcast(AgentViewEvent::TextDelta(delta.clone()));
                 self.refresh_usage(metrics);
             }
-            ProviderSignal::Reasoning(item) => {
+            ModelSignal::Reasoning(item) => {
                 self.merge_text_delta();
 
                 let message = Message::Reasoning(item.clone());
@@ -166,7 +181,7 @@ where
                 self.context.histories_mut().push(message);
                 self.refresh_usage(metrics);
             }
-            ProviderSignal::Search(search) => {
+            ModelSignal::Search(search) => {
                 self.merge_text_delta();
 
                 if search.status() != SearchStatus::Running {
@@ -179,7 +194,7 @@ where
                 self.view_bus
                     .broadcast(AgentViewEvent::Search(search.into()));
             }
-            ProviderSignal::ToolCallStarted(call) => {
+            ModelSignal::ToolCallStarted(call) => {
                 metrics.tool_call_count += 1;
                 self.merge_text_delta();
 
@@ -198,13 +213,14 @@ where
                     .broadcast(AgentViewEvent::Tool(self.tool.present_running(call)));
                 batch.push(call.clone());
             }
-            ProviderSignal::ToolCallCompleted(result) => {
+            ModelSignal::ToolCallCompleted(result) => {
                 self.merge_text_delta();
 
                 let message = Message::ToolCallResult {
                     call_id: result.id().as_str().to_owned(),
                     output: result.clone().into_provider_output(),
                     summary: result.summary().cloned(),
+                    images: result.images().to_vec(),
                 };
 
                 metrics.push_output(message.clone());
@@ -213,7 +229,7 @@ where
 
                 self.prepare_provider_context(metrics, cancellation).await;
             }
-            ProviderSignal::Completed { reason, usage } => {
+            ModelSignal::Completed { reason, usage } => {
                 self.refresh_output_tokens(metrics);
                 metrics.set_usage(*usage);
                 metrics.finish_request();
@@ -256,7 +272,7 @@ where
                     self.refresh_token_count(metrics.total_tokens);
                 }
             }
-            ProviderSignal::Unsupported => {
+            ModelSignal::Unsupported => {
                 metrics.unsupported_signal_count += 1;
             }
         }
@@ -296,6 +312,11 @@ where
         let span = tracing::info_span!("agent.turn", turn_id = %turn_id);
 
         self.view_bus.broadcast(AgentViewEvent::TurnStart);
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentTurnStarted(TurnLifecycleEvent {
+                session_id: self.context.id(),
+            }));
+        }
 
         let result = async {
             tracing::info!(event = "agent.turn.started");
@@ -337,6 +358,15 @@ where
             Err(error) => (false, Some(error.to_string())),
         };
 
+        if let Some(ctx) = &self.ctx {
+            ctx.emit(&AgentTurnFinished(TurnFinishedEvent {
+                session_id: self.context.id(),
+                completed,
+                error: error.clone(),
+            }));
+        }
+
+        self.broadcast_context_breakdown();
         self.view_bus
             .broadcast(AgentViewEvent::TurnFinished { completed, error });
 
@@ -353,6 +383,16 @@ where
 
         loop {
             if matches!(self.turn, NextTurn::Stop) {
+                return Ok(metrics);
+            }
+            if self
+                .max_requests
+                .is_some_and(|limit| metrics.provider_requests >= limit)
+            {
+                tracing::info!(
+                    event = "agent.turn.max_requests_reached",
+                    provider_request_count = metrics.provider_requests,
+                );
                 return Ok(metrics);
             }
 

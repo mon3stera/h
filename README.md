@@ -24,7 +24,7 @@ may still change.
 - Session archives and interactive resume support.
 - Automatic context compaction and lightweight summaries for older tool output.
 - Preservation of provider-native reasoning and tool-call history.
-- Slash commands with prefix completion: `/clear` and `/compact`.
+- Slash commands with prefix completion, including `/clear`, `/compact`, and `/fork`.
 - Local Skill discovery compatible with h, Codex, Claude Code, and the common
   `.agents/skills` layout.
 - Persistent user and project memory with bounded startup indexes and on-demand
@@ -194,18 +194,54 @@ h --resume <SESSION_ID>
 
 Inside the TUI:
 
-- `Alt+Enter` submits the prompt; `Ctrl+Enter` also works in terminals that
-  support an enhanced keyboard protocol. Plain Enter inserts a newline.
+- `Alt+Enter` submits the prompt; `Ctrl+Enter` and `Cmd+Enter` also work in
+  terminals that support the Kitty keyboard enhancement protocol. Plain Enter
+  inserts a newline.
 - Paste an image with `Ctrl+V`. Attached images appear below the prompt as
   thumbnails with `[Image N ×]` labels and can be removed with their `×` button
   or with Backspace while the text is empty. Kitty, Sixel, and iTerm2 graphics
   are detected automatically, with Unicode half-blocks as the fallback.
 - `Shift+Tab` focuses image attachments; Left/Right selects one, Backspace or
   Delete removes it, and Esc or Tab returns to text input.
+- `Ctrl+G` toggles the Context sidebar when the terminal is at least 100 columns
+  wide and 16 rows tall. It shows estimated token counts for the active system
+  prompt, injected memory index, compartments, conversation, tool history, and
+  tool definitions plus request framing. It refreshes at request boundaries
+  and after compaction. Each percentage is a share of the estimated context
+  in use, not of the model's full window. These estimates can differ from the
+  context total anchored to provider usage in the footer.
+- The turn indicator alternates between `h-ing...` and `Thinking...`, and
+  describes active tool use with `Exploring...`, `Editing...`, or `Running...`.
 - `Esc` cancels the active turn.
 - `Ctrl+C` exits the application.
 - `/clear` archives the current context and starts a new session.
-- `/compact` manually compacts the current context.
+- `/fork` saves the current session and continues in a new branch with the
+  same conversation and compaction state. The parent ID is printed so you can
+  return with `h --resume <PARENT_ID>`; branches are marked `[fork]` in the
+  resume picker. Usage counters start fresh, and running subagents are not
+  carried over. Forking a conversation does not fork the Git worktree.
+- Submit `/btw <question>` with `Alt+Enter` to open a read-only tab that streams
+  one answer using a snapshot of the main conversation at a turn boundary.
+  It cannot call tools. The question and answer stay out of the main
+  conversation and are not saved in an archive.
+  The main conversation can continue while the answer streams. Click a tab or
+  use `Ctrl+T` to cycle, `Esc` to return to Main without closing the tab, and
+  `Ctrl+W` in a read-only tab to close it and stop any unfinished answer.
+- Click a subagent’s bottom status row to open its conversation in a tab.
+  The tab shows its recent transcript and live tool output. Type a follow-up
+  and submit with `Alt+Enter` once it is idle; the same subagent continues with
+  its existing context and tools. `Esc` returns to Main and `Ctrl+W` closes
+  the view without stopping the subagent. Direct follow-ups do not wake Main.
+- `/compact` manually compacts the current context into a structured Compartment.
+- `/dream` runs Dreamer verification and fact promotion for the current session.
+
+You can also run Dreamer directly from the CLI for one session or all idle
+sessions with pending facts:
+
+```bash
+h dream
+h dream --session <SESSION_ID> --profile <PROFILE>
+```
 
 ## Skills and Instructions
 
@@ -227,25 +263,49 @@ Persistent instructions can be placed in `.h/AGENTS.md`, `~/.h/AGENTS.md`, or
 
 ```text
 .
-├── src/                  CLI entry point, chorda session wiring, `h serve`, and logging
-├── crates/h-core/        Agent runtime, context, providers, tools, Skills, and core plugins
-├── crates/h-mcp/         MCP configuration, stdio clients, and chorda plugin
-├── crates/h-memory/      Persistent user and project memory chorda plugin
-├── crates/h-tui/         Interactive terminal UI chorda plugin
-└── extensions/h-vscode/  VS Code chat extension backed by `h serve`
+├── src/                        CLI entry point, chorda session wiring, `h serve`, `h dream`, and logging
+├── crates/h-core/              Agent runtime, context, providers, tools, Skills, and core plugins
+├── crates/h-magic-context/     SQLite memory, §N§ paragraph control, async Compartments, and Dreamer plugin
+├── crates/h-mcp/               MCP configuration, stdio clients, and chorda plugin
+├── crates/h-tui/               Interactive terminal UI chorda plugin
+└── extensions/h-vscode/        VS Code chat extension backed by `h serve`
 ```
 
-Subsystems (core tools, startup prompts, memory, MCP servers, the main agent
-loop, and the TUI/headless frontends) run as `chorda` plugins so frontends and
-extensions can compose and intercept the runtime cleanly.
+Subsystems (core tools, startup prompts, `h-magic-context`, MCP servers, the
+main agent loop, and the TUI/headless frontends) run as `chorda` plugins so
+frontends and extensions can compose and intercept the runtime cleanly.
 
-## Memory
+## Context & Memory (`h-magic-context`)
 
-`h` stores persistent memory under `~/.h/memory`. User memory applies across
-repositories, while project memory is isolated by the current Git repository.
-Only bounded index snapshots are injected at startup; the agent can search and
-read every stored topic on demand. Memory topics are plain Markdown, and their
-generated `INDEX.md` files can be rebuilt from topic metadata.
+`h` persists session paragraphs (`§N§`), structured XML Compartments,
+candidate `session_facts`, and curated `memories` in SQLite (`~/.h/h.db`, WAL
+mode):
+
+- **Paragraph control**: every message carries a session-monotonic `§N§`
+  number. The model can fold obsolete messages with `ctx_reduce` (excluded
+  from both active context and Organizer input) and recover verbatim original
+  text anytime with `ctx_expand`.
+- **Async Compartment compaction**: at 65% of `context_window`, a background
+  Organizer compiles a structured XML Compartment (using up to 6 recent
+  compartments capped at 1,800 chars each for continuity); at 80%, the active
+  context swaps seamlessly to
+  `[system][<project_memories>][c1..ck][tail]` (active compartments bounded to
+  40,000 tokens, oldest archived first).
+- **Memory & hybrid recall**: five categories (`ARCHITECTURE`, `CONSTRAINTS`,
+  `CONVENTIONS`, `PREFERENCES`, `ENVIRONMENT`; only `PREFERENCES` is shared
+  globally across projects) scored with decay-aware LRU/spaced-repetition
+  (`S(t) < 0.15` auto-archived on injection; `<project_memories>` injected at
+  startup and compartment swap-in with a 4,000-token cap). `ctx_search` runs
+  bilingual ASCII+CJK SQLite FTS5 BM25 + optional `sqlite-vec` vector search +
+  RRF fusion + optional `/v1/rerank`, restoring any recalled archived entry.
+- **Background Dreamer**: verifies pending `session_facts` and stale signals
+  using read-only project tools (`read_file`, `grep`) and promotes verified
+  facts into `memories` via in-process idle timers, startup sweeps (with a
+  multi-process SQLite lease lock), `/dream`, or `h dream`.
+
+Optional `[context]` and `[memory]` tables in `~/.h/config.toml` customize
+compaction thresholds, scoring parameters, `[memory.embedding]`,
+`[memory.rerank]`, and `[memory.dreamer]`.
 
 ## Safety
 

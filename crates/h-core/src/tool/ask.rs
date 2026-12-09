@@ -150,6 +150,7 @@ impl Presenter for AskPresenter {
             target: Some(target),
             status,
             blocks: Vec::new(),
+            detail_blocks: Vec::new(),
         }
     }
 
@@ -161,6 +162,7 @@ impl Presenter for AskPresenter {
             target: Some(question(call)),
             status: ToolCallStatus::Running,
             blocks: Vec::new(),
+            detail_blocks: Vec::new(),
         }
     }
 }

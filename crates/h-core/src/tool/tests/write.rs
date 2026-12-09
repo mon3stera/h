@@ -183,6 +183,7 @@ fn write_file_presenter_renders_added_lines_at_absolute_positions() {
             "start_line": 41,
         })),
         summary: None,
+        images: Vec::new(),
     };
     let presentation = WriteFilePresenter.completed(&call, &result);
 

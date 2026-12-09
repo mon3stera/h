@@ -7,15 +7,64 @@ use crate::{
     tool::{Presentation, ToolCall, ToolCallResult},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AgentCommand {
     Prompt(UserInput),
+    /// One tool-free answer from a snapshot, routed only to its read-only view.
+    Btw {
+        question: String,
+        updates: tokio::sync::mpsc::Sender<AgentViewEvent>,
+    },
+    /// Background plugin notification (e.g. subagent completion or failure)
+    /// that wakes an idle agent without echoing a user prompt in the UI.
+    /// Bound to its originating session so queued notifications do not cross
+    /// session switches.
+    SystemWakeup {
+        session_id: String,
+        text: String,
+    },
     Run(Command),
     Cancel,
     /// Replays the whole conversation onto the view bus, so a frontend that
     /// missed part of the stream (a reconnected IDE webview) can rebuild its
     /// transcript without restarting the session.
     Rebroadcast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentRunState {
+    Running,
+    Idle,
+    Completed,
+    Error,
+    Cancelled,
+}
+
+/// Snapshot of one active or recently settled subagent for UI status bars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubagentView {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<String>,
+    pub state: SubagentRunState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Local token estimates for disjoint parts of the active provider context.
+/// These are not the provider's usage numbers or the size of the session archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ContextBreakdown {
+    pub system_prompt: usize,
+    pub memory: usize,
+    pub compartments: usize,
+    pub provider_compaction: usize,
+    pub conversation: usize,
+    pub tool_history: usize,
+    pub tools_and_framing: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,9 +81,8 @@ pub enum AgentViewEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         thinking_effort: Option<String>,
     },
-    /// A prompt the user already submitted. The live path never needs this — the
-    /// UI echoes what was typed as it is committed — but replaying an archived
-    /// session has no other way to put the user's own turns back on screen.
+    /// A committed prompt for transcript replay or a subagent view. The main
+    /// TUI echoes its own prompts locally instead of waiting for this event.
     Prompt(String),
     TextDelta(String),
     Search(SearchView),
@@ -48,6 +96,8 @@ pub enum AgentViewEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         turn: Option<usize>,
     },
+    /// Estimated category counts; `None` means the estimator is unavailable.
+    ContextBreakdown(Option<ContextBreakdown>),
     /// Session-wide token accounting summed over every provider-reported
     /// request, broadcast each time a request settles. Lets the UI show the
     /// session's cache hit rate and total spend.
@@ -59,11 +109,22 @@ pub enum AgentViewEvent {
     },
     /// The previous context was archived and replaced by a fresh session.
     SessionStarted,
+    /// Switched to a new branch that inherits the transcript, but not the
+    /// parent's usage counters or running background tasks.
+    SessionForked {
+        parent_id: String,
+        session_id: String,
+    },
     /// A slash command finished, whether successfully or with an error already
     /// reported through [`Self::Err`].
     CommandFinished(Command),
+    /// Full snapshot of currently tracked subagents for the UI footer.
+    Subagents(Vec<SubagentView>),
     /// Context compaction completed and replaced the previous context window.
     ContextCompacted,
+    /// Informational status notice rendered inline in the transcript (for
+    /// example background compartment lifecycle updates).
+    Notice(String),
     /// `completed` is true when the turn ended because the model finished
     /// speaking, rather than because it failed part way through. `error`
     /// carries the terminal failure message when the turn ended with an error.
@@ -95,7 +156,7 @@ pub struct Usage {
 }
 
 #[derive(Debug, Clone)]
-pub enum ProviderSignal {
+pub enum ModelSignal {
     TextDelta(String),
     Reasoning(Vec<u8>),
     Search(Search),
@@ -196,6 +257,7 @@ mod tests {
                 message: "exit 1".to_owned(),
             },
             blocks: vec![DisplayBlock::Summary("done".to_owned())],
+            detail_blocks: Vec::new(),
         };
 
         assert_eq!(

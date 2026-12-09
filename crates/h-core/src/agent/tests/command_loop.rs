@@ -7,7 +7,7 @@ async fn command_loop_executes_a_prompt_to_completion() {
     let archive = TempArchive::new();
     let mut agent = Agent::new(SignalProvider::new(
         [vec![
-            ProviderSignal::TextDelta("hello".to_owned()),
+            ModelSignal::TextDelta("hello".to_owned()),
             completed(CompletedReason::Final),
         ]],
         text_bytes,
@@ -52,11 +52,11 @@ async fn command_loop_preserves_queued_prompt_order() {
     let mut agent = Agent::new(SignalProvider::new(
         [
             vec![
-                ProviderSignal::TextDelta("first answer".to_owned()),
+                ModelSignal::TextDelta("first answer".to_owned()),
                 completed(CompletedReason::Final),
             ],
             vec![
-                ProviderSignal::TextDelta("second answer".to_owned()),
+                ModelSignal::TextDelta("second answer".to_owned()),
                 completed(CompletedReason::Final),
             ],
         ],
@@ -232,4 +232,101 @@ fn initialize_broadcasts_startup_to_existing_view_subscriber() {
             thinking_effort: Some(thinking_effort),
         } if model == "test-model" && thinking_effort == "high"
     ));
+}
+
+#[tokio::test]
+async fn effort_command_updates_provider_and_broadcasts_startup() {
+    use parking_lot::Mutex;
+
+    use crate::{command::Command, config::ReasoningEffort};
+
+    struct MutableEffortProvider {
+        effort: Mutex<ReasoningEffort>,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for MutableEffortProvider {
+        fn name(&self) -> &str {
+            "test-model"
+        }
+
+        fn thinking_effort(&self) -> Option<&str> {
+            Some(self.effort.lock().as_str())
+        }
+
+        fn set_thinking_effort(&self, effort: ReasoningEffort) -> anyhow::Result<()> {
+            *self.effort.lock() = effort;
+            Ok(())
+        }
+
+        fn define_tools(&mut self, _specs: Vec<ToolDefinition>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn stream(&self, _input: &[Message]) -> anyhow::Result<ModelEventStream> {
+            Ok(stream::empty().boxed())
+        }
+    }
+
+    let mut agent = Agent::new(MutableEffortProvider {
+        effort: Mutex::new(ReasoningEffort::Medium),
+    });
+    let mut receiver = agent.subscribe_view();
+
+    agent
+        .run_command(Command::Effort(ReasoningEffort::Xhigh))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        AgentViewEvent::Startup {
+            model,
+            thinking_effort: Some(thinking_effort),
+        } if model == "test-model" && thinking_effort == "xhigh"
+    ));
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        AgentViewEvent::CommandFinished(Command::Effort(ReasoningEffort::Xhigh))
+    ));
+}
+
+#[tokio::test]
+async fn fork_drops_wakeups_queued_for_the_parent() {
+    let archive = TempArchive::new();
+    let mut agent = Agent::new(SignalProvider::new(
+        [vec![completed(CompletedReason::Final)]],
+        text_bytes,
+    ));
+    agent.with_archive_dir(&archive.path);
+    agent.append_prompt("parent question".into());
+    let parent_id = agent.session_id();
+    let mut events = agent.subscribe_view();
+    let (commands, receiver) = tokio::sync::mpsc::channel(3);
+    commands
+        .send(AgentCommand::Run(Command::Fork))
+        .await
+        .unwrap();
+    commands
+        .send(AgentCommand::SystemWakeup {
+            session_id: parent_id,
+            text: "late subagent result".into(),
+        })
+        .await
+        .unwrap();
+    commands
+        .send(AgentCommand::Prompt("child question".into()))
+        .await
+        .unwrap();
+
+    let drive = async move {
+        assert!(receive_turn_finished(&mut events).await);
+        drop(commands);
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(agent.run(receiver), drive);
+    })
+    .await
+    .unwrap();
+    assert_eq!(agent.prompts(), ["parent question", "child question"]);
 }

@@ -387,6 +387,59 @@ async fn read_file_rejects_invalid_utf8_in_scanned_lines() {
     fs::remove_file(path).await.unwrap();
 }
 
+#[tokio::test]
+async fn read_file_reads_supported_images_and_attaches_image_payload() {
+    let path = temporary_file("sample.png");
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13_u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&128_u32.to_be_bytes());
+    png.extend_from_slice(&96_u32.to_be_bytes());
+    fs::write(&path, &png).await.unwrap();
+
+    let reader = ReadFileTool::new(FileBufferStore::default());
+    let output = TypedTool::call(
+        &reader,
+        ReadFileToolArgs {
+            path: path.to_string_lossy().into_owned(),
+            start_line: None,
+            end_line: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(output.images().len(), 1);
+    assert_eq!(output.images()[0].media_type(), "image/png");
+    assert_eq!((output.images()[0].width(), output.images()[0].height()), (128, 96));
+
+    let compacted = TypedTool::compact(&reader, output.summary().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(compacted.contains("image/png 128x96"));
+
+    let call = ToolCall::new(
+        "call-img",
+        "read_file",
+        json!({ "path": path.to_string_lossy() }),
+    );
+    let result = ToolCallResult::success_with_summary(
+        call.id().clone(),
+        serde_json::to_value(output.value()).unwrap(),
+        output.summary().cloned(),
+    )
+    .with_images(output.images().to_vec());
+    let presentation = ReadFilePresenter.completed(&call, &result);
+    assert!(presentation.blocks.is_empty());
+    assert!(matches!(
+        presentation.detail_blocks.as_slice(),
+        [DisplayBlock::Summary(summary)] if summary.contains("Image: image/png 128x96")
+    ));
+
+    fs::remove_file(path).await.unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proc_files_bypass_the_reusable_index() {
@@ -436,6 +489,7 @@ fn read_file_presenter_hides_successful_output() {
             "has_more": true,
         })),
         summary: None,
+        images: Vec::new(),
     };
     let presentation = ReadFilePresenter.completed(&call, &result);
 
@@ -444,6 +498,19 @@ fn read_file_presenter_hides_successful_output() {
     assert_eq!(presentation.label, "built-in");
     assert_eq!(presentation.target.as_deref(), Some("src/main.rs"));
     assert!(presentation.blocks.is_empty());
+    assert!(matches!(
+        &presentation.detail_blocks[..],
+        [
+            DisplayBlock::Summary(summary),
+            DisplayBlock::CodeBlock {
+                content,
+                show_line_numbers: true,
+                start_line_number: 2,
+                ..
+            },
+        ] if summary == "Lines 2-3"
+            && content == "fn two() {}\nfn three() {}"
+    ));
 }
 
 #[test]
@@ -466,6 +533,7 @@ fn read_file_presenter_presents_failure() {
             message: "not found".to_owned(),
         },
         summary: None,
+        images: Vec::new(),
     };
     let presentation = ReadFilePresenter.completed(&call, &result);
 

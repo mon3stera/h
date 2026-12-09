@@ -2,7 +2,7 @@
 
 use ratatui::{style::Color, text::Span};
 
-use crate::app::status::SPINNER_WORD;
+const FIRST_LABEL: &str = "h-ing...";
 
 use super::*;
 
@@ -47,7 +47,7 @@ fn the_spinner_is_flanked_by_gaps() {
 
 /// The word spans of the spinner line, skipping the leading glyph.
 fn spinner_word(app: &App) -> Vec<Span<'static>> {
-    app.spinner_line().spans[1..1 + SPINNER_WORD.len()].to_vec()
+    app.spinner_line().spans[1..1 + FIRST_LABEL.len()].to_vec()
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn the_chase_starts_with_the_whole_word_plain() {
 
     let word = spinner_word(&app);
 
-    assert_eq!(word.len(), SPINNER_WORD.len());
+    assert_eq!(word.len(), FIRST_LABEL.len());
     assert!(
         word.iter().all(|span| span.style.fg.is_none()),
         "the rest frame shows no gray: {word:?}"
@@ -65,45 +65,84 @@ fn the_chase_starts_with_the_whole_word_plain() {
 }
 
 #[test]
-fn the_gray_moves_through_the_word_one_character_at_a_time() {
+fn a_four_character_band_slides_through_the_word() {
     let (mut app, _) = app_with_size(40, 8);
-    app.state.turn_in_progress = true;
 
-    app.advance_spinner();
-    let word = spinner_word(&app);
-    assert_eq!(word[0].content.as_ref(), "h");
-    assert_eq!(word[0].style.fg, Some(Color::DarkGray));
-    assert!(
-        word[1..].iter().all(|span| span.style.fg.is_none()),
-        "only the first character is gray: {word:?}"
-    );
+    fn gray_positions(word: &[Span<'static>]) -> Vec<usize> {
+        word.iter()
+            .enumerate()
+            .filter_map(|(index, span)| (span.style.fg == Some(Color::DarkGray)).then_some(index))
+            .collect()
+    }
 
+    for start in 0..=FIRST_LABEL.len() - 4 {
+        app.advance_spinner();
+        assert_eq!(
+            gray_positions(&spinner_word(&app)),
+            (start..start + 4).collect::<Vec<_>>()
+        );
+    }
     app.advance_spinner();
-    let word = spinner_word(&app);
-    assert_eq!(word[0].style.fg, None, "the gray moves on");
-    assert_eq!(word[1].content.as_ref(), "-");
-    assert_eq!(word[1].style.fg, Some(Color::DarkGray));
+    assert!(gray_positions(&spinner_word(&app)).is_empty());
 }
 
 #[test]
-fn the_chase_restarts_with_the_whole_word_plain() {
-    let (mut app, _) = app_with_size(40, 8);
-    app.state.turn_in_progress = true;
-
-    // The last character of the word turns gray...
-    for _ in 0..SPINNER_WORD.len() {
+fn thinking_labels_vary_between_turns_but_not_between_frames() {
+    let (mut app, mut terminal) = app_with_size(60, 12);
+    app.handle_agent_event(AgentViewEvent::TurnStart);
+    assert!(
+        drawn(&mut app, &mut terminal)
+            .iter()
+            .any(|row| row.contains("h-ing..."))
+    );
+    app.handle_agent_event(AgentViewEvent::TurnFinished {
+        completed: true,
+        error: None,
+    });
+    app.handle_agent_event(AgentViewEvent::TurnStart);
+    for _ in 0..12 {
+        assert!(
+            drawn(&mut app, &mut terminal)
+                .iter()
+                .any(|row| row.contains("Thinking..."))
+        );
         app.advance_spinner();
     }
-    let word = spinner_word(&app);
-    assert_eq!(word[SPINNER_WORD.len() - 1].style.fg, Some(Color::DarkGray));
+}
 
-    // ...and the next tick returns to the whole word plain again.
-    app.advance_spinner();
-    let word = spinner_word(&app);
-    assert!(
-        word.iter().all(|span| span.style.fg.is_none()),
-        "the cycle restarts from the rest frame: {word:?}"
-    );
+#[test]
+fn spinner_describes_active_tools_and_returns_to_thinking() {
+    use h_core::tool::{Presentation, ToolCallId, ToolCallStatus};
+
+    let (mut app, mut terminal) = app_with_size(60, 12);
+    app.handle_agent_event(AgentViewEvent::TurnStart);
+    for (name, expected) in [
+        ("ReadFile", "Exploring..."),
+        ("Edit", "Editing..."),
+        ("Write", "Editing..."),
+        ("Bash", "Running..."),
+    ] {
+        let mut tool = Presentation {
+            call_id: ToolCallId(name.into()),
+            name: name.into(),
+            label: name.into(),
+            target: None,
+            status: ToolCallStatus::Running,
+            blocks: vec![],
+            detail_blocks: vec![],
+        };
+        app.handle_agent_event(AgentViewEvent::Tool(tool.clone()));
+        assert!(
+            drawn(&mut app, &mut terminal)
+                .iter()
+                .any(|row| row.contains(expected))
+        );
+        tool.status = ToolCallStatus::Succeeded;
+        app.handle_agent_event(AgentViewEvent::Tool(tool));
+        let rows = drawn(&mut app, &mut terminal);
+        assert!(!rows.iter().any(|row| row.contains(expected)));
+        assert!(rows.iter().any(|row| row.contains("h-ing...")));
+    }
 }
 
 #[test]
@@ -374,4 +413,137 @@ fn the_spinner_word_stays_whole_as_the_glyphs_rotate() {
     let rows = drawn(&mut app, &mut terminal);
 
     assert!(rows.iter().any(|row| row.contains("h-ing...")), "{rows:?}");
+}
+
+#[test]
+fn subagents_render_below_the_main_model_status_line() {
+    use h_core::event::{SubagentRunState, SubagentView};
+
+    let (mut app, mut terminal) = app_with_size(90, 12);
+
+    app.handle_agent_event(AgentViewEvent::Startup {
+        model: "gbu-gemini-4-neon".to_owned(),
+        thinking_effort: Some("medium".to_owned()),
+    });
+    app.handle_agent_event(AgentViewEvent::Subagents(vec![
+        SubagentView {
+            id: "sub_1".to_owned(),
+            name: "Reviewer".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            thinking_effort: Some("low".to_owned()),
+            state: SubagentRunState::Running,
+            detail: None,
+        },
+        SubagentView {
+            id: "sub_2".to_owned(),
+            name: "Explorer".to_owned(),
+            model: "gbu-gemini-4-neon".to_owned(),
+            thinking_effort: Some("medium".to_owned()),
+            state: SubagentRunState::Error,
+            detail: None,
+        },
+    ]));
+
+    let rows = drawn(&mut app, &mut terminal);
+    let len = rows.len();
+
+    assert!(
+        rows[len - 3].starts_with("gbu-gemini-4-neon · medium"),
+        "main status line stays directly above subagents: {rows:?}"
+    );
+    assert!(
+        rows[len - 2].starts_with("- Reviewer (deepseek-flash · low)")
+            && rows[len - 2].ends_with("running..."),
+        "first subagent row should render below main status line: {rows:?}"
+    );
+    assert!(
+        rows[len - 1].starts_with("- Explorer (gbu-gemini-4-neon · medium)")
+            && rows[len - 1].ends_with("error"),
+        "second subagent row should render at the very bottom: {rows:?}"
+    );
+
+    // Starting a fresh session clears the subagent rows back to zero height.
+    app.handle_agent_event(AgentViewEvent::SessionStarted);
+    let rows = drawn(&mut app, &mut terminal);
+    assert!(
+        rows.last()
+            .is_some_and(|row| row.starts_with("gbu-gemini-4-neon · medium")),
+        "clearing session restores main status line to the bottom row: {rows:?}"
+    );
+}
+
+#[test]
+fn subagents_bar_caps_at_five_rows_with_overflow_summary() {
+    use h_core::event::{SubagentRunState, SubagentView};
+
+    let (mut app, mut terminal) = app_with_size(80, 14);
+    let list = (1..=7)
+        .map(|i| SubagentView {
+            id: format!("sub_{i}"),
+            name: format!("Worker{i}"),
+            model: "deepseek-flash".to_owned(),
+            thinking_effort: None,
+            state: SubagentRunState::Idle,
+            detail: None,
+        })
+        .collect();
+
+    app.handle_agent_event(AgentViewEvent::Subagents(list));
+    assert_eq!(app.subagents_height(), 5);
+
+    let rows = drawn(&mut app, &mut terminal);
+    let len = rows.len();
+    assert!(
+        rows[len - 5].starts_with("- Worker1 (deepseek-flash)") && rows[len - 5].ends_with("idle"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[len - 2].starts_with("- Worker4 (deepseek-flash)") && rows[len - 2].ends_with("idle"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[len - 1].contains("+3 more subagents"),
+        "fifth row should summarize remaining subagents: {rows:?}"
+    );
+}
+
+#[test]
+fn a_running_subagent_keeps_a_row_when_settled_ones_overflow() {
+    use h_core::event::{SubagentRunState, SubagentView};
+
+    let (mut app, mut terminal) = app_with_size(80, 14);
+    let idle = (1..=5).map(|i| SubagentView {
+        id: format!("sub_{i}"),
+        name: format!("Worker{i}"),
+        model: "deepseek-flash".to_owned(),
+        thinking_effort: None,
+        state: SubagentRunState::Idle,
+        detail: None,
+    });
+    let running = SubagentView {
+        id: "sub_6".to_owned(),
+        name: "LateWorker".to_owned(),
+        model: "deepseek-flash".to_owned(),
+        thinking_effort: None,
+        state: SubagentRunState::Running,
+        detail: Some("running...".to_owned()),
+    };
+    app.handle_agent_event(AgentViewEvent::Subagents(
+        idle.chain(std::iter::once(running)).collect(),
+    ));
+
+    let rows = drawn(&mut app, &mut terminal);
+
+    assert!(
+        rows.iter().any(|row| row.contains("LateWorker")),
+        "the running subagent must not be hidden behind the overflow row: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("+2 more subagents")),
+        "the two eldest settled subagents should overflow: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Worker4")),
+        "settled subagents must yield their rows to the running one: {rows:?}"
+    );
 }

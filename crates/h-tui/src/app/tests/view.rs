@@ -131,3 +131,113 @@ fn ready_agent_events_are_folded_before_the_next_draw() {
     assert_eq!(app.state.revision, 2);
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn context_sidebar_toggles_and_shows_estimated_shares() {
+    use h_core::event::ContextBreakdown;
+
+    let (mut app, mut terminal) = app_with_size(100, 16);
+    let (tx, mut rx) = mpsc::channel(1);
+    app.handle_agent_event(AgentViewEvent::ContextBreakdown(Some(ContextBreakdown {
+        system_prompt: 500,
+        memory: 100,
+        compartments: 150,
+        provider_compaction: 50,
+        conversation: 100,
+        tool_history: 0,
+        tools_and_framing: 100,
+    })));
+    assert!(
+        !drawn(&mut app, &mut terminal)
+            .iter()
+            .any(|row| row.contains("System Prompt"))
+    );
+
+    let toggle = press(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    app.handle_key(toggle, &tx).await;
+    let rows = drawn(&mut app, &mut terminal);
+    for (category, share) in [
+        ("System Prompt", "50.0%"),
+        ("Memory", "10.0%"),
+        ("Compartments", "15.0%"),
+        ("Compacted history", "5.0%"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(category) && row.ends_with(share)),
+            "{rows:?}"
+        );
+    }
+    assert_eq!(
+        app.state.revision, 0,
+        "a status update does not rebuild the transcript"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "the toggle does not submit a command"
+    );
+
+    app.handle_agent_event(AgentViewEvent::SessionStarted);
+    assert!(
+        drawn(&mut app, &mut terminal)
+            .iter()
+            .any(|row| row.contains("No context estimate yet"))
+    );
+    app.handle_key(toggle, &tx).await;
+    assert!(
+        drawn(&mut app, &mut terminal)
+            .iter()
+            .any(|row| row.contains("Ctrl+G Context"))
+    );
+}
+
+#[test]
+fn context_sidebar_collapses_on_small_terminals_without_changing_the_preference() {
+    use ratatui::layout::Rect;
+
+    let (mut app, mut terminal) = app_with_size(99, 24);
+    app.show_sidebar = true;
+    assert!(
+        !drawn(&mut app, &mut terminal)
+            .iter()
+            .any(|row| row.contains("No context estimate yet"))
+    );
+    assert!(app.split_sidebar(Rect::new(0, 0, 100, 15)).1.is_none());
+    assert!(app.split_sidebar(Rect::new(0, 0, 100, 16)).1.is_some());
+}
+
+#[tokio::test]
+async fn fork_preserves_transcript_and_resets_session_status() {
+    use h_core::{command::Command, event::AgentCommand};
+
+    let (mut app, mut terminal) = app_with_size(100, 20);
+    app.handle_agent_event(AgentViewEvent::Prompt("earlier question".into()));
+    app.state.session_input_tokens = 900;
+    app.state.session_cached_tokens = 800;
+    let (tx, mut rx) = mpsc::channel(1);
+
+    app.handle_paste("/fork");
+    app.handle_key(press(KeyCode::Enter, KeyModifiers::NONE), &tx)
+        .await;
+    assert!(matches!(rx.try_recv(), Ok(AgentCommand::Run(Command::Fork))));
+    assert_eq!(app.pending_command, Some(Command::Fork));
+
+    app.handle_agent_event(AgentViewEvent::SessionForked {
+        parent_id: "parent-session".into(),
+        session_id: "child-session".into(),
+    });
+    app.handle_agent_event(AgentViewEvent::CommandFinished(Command::Fork));
+    let rows = drawn(&mut app, &mut terminal);
+    assert!(rows.iter().any(|row| row.contains("earlier question")));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Forked session: child-session"))
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("h --resume parent-session"))
+    );
+    assert_eq!(app.state.session_input_tokens, 0);
+    assert_eq!(app.state.session_cached_tokens, 0);
+    assert_eq!(app.pending_command, None);
+}

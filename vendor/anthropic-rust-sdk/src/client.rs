@@ -12,6 +12,8 @@ use reqwest::{Client as HttpClient, Method, Response};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// 遗留 Text Completions 提示常量。
@@ -51,7 +53,7 @@ impl Default for ClientOptions {
 /// Anthropic API 客户端。
 #[derive(Clone)]
 pub struct Anthropic {
-    http: HttpClient,
+    http: Arc<RwLock<HttpClient>>,
     api_key: Option<String>,
     auth_token: Option<String>,
     base_url: String,
@@ -94,15 +96,7 @@ impl Anthropic {
         let timeout = options.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
 
-        let http = HttpClient::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| {
-                Error::Connection(ConnectionError {
-                    message: e.to_string(),
-                    source: Some(Box::new(e)),
-                })
-            })?;
+        let http = Arc::new(RwLock::new(build_http_client(timeout)?));
 
         Ok(Self {
             http,
@@ -207,8 +201,30 @@ impl Anthropic {
     where
         B: Serialize + ?Sized,
     {
-        self.request_raw(Method::POST, path, Some(body), true, extra_headers)
-            .await
+        let response = self
+            .request_raw(Method::POST, path, Some(body), true, extra_headers)
+            .await?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let headers = response.headers().clone();
+            let bytes = response.bytes().await.map_err(|e| {
+                Error::Connection(ConnectionError {
+                    message: e.to_string(),
+                    source: Some(Box::new(e)),
+                })
+            })?;
+            let body_json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            let fallback = (!bytes.is_empty() && body_json.is_null())
+                .then(|| String::from_utf8_lossy(&bytes).into_owned());
+            return Err(ApiError::generate(
+                Some(status),
+                body_json,
+                fallback,
+                header_map_from_reqwest(&headers),
+            ));
+        }
+
+        Ok(response)
     }
 
     pub(crate) async fn post_empty<T>(&self, path: &str) -> Result<T, Error>
@@ -413,7 +429,10 @@ impl Anthropic {
         loop {
             let mut headers = self.build_headers(stream)?;
             merge_headers(&mut headers, extra_headers);
-            let mut req = self.http.request(method.clone(), url).headers(headers);
+            let mut req = self
+                .http_client()
+                .request(method.clone(), url)
+                .headers(headers);
 
             if let Some(b) = body {
                 req = req.json(b);
@@ -422,14 +441,15 @@ impl Anthropic {
             let response = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    self.refresh_http_client();
                     if e.is_timeout() {
                         return Err(Error::ConnectionTimeout(ConnectionTimeoutError(
-                            e.to_string(),
+                            format_reqwest_error(&e),
                         )));
                     }
                     if retries_remaining == 0 {
                         return Err(Error::Connection(ConnectionError {
-                            message: e.to_string(),
+                            message: format_reqwest_error(&e),
                             source: Some(Box::new(e)),
                         }));
                     }
@@ -558,6 +578,22 @@ impl Anthropic {
             .await
     }
 
+    fn http_client(&self) -> HttpClient {
+        self.http
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn refresh_http_client(&self) {
+        if let Ok(fresh) = build_http_client(self.timeout) {
+            *self
+                .http
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
+        }
+    }
+
     fn build_url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
@@ -594,7 +630,10 @@ impl Anthropic {
             if let Some(extra) = extra_headers {
                 merge_headers(&mut headers, extra);
             }
-            let mut req = self.http.request(method.clone(), url).headers(headers);
+            let mut req = self
+                .http_client()
+                .request(method.clone(), url)
+                .headers(headers);
 
             if let Some(b) = body {
                 req = req.json(b);
@@ -603,14 +642,15 @@ impl Anthropic {
             let response = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    self.refresh_http_client();
                     if e.is_timeout() {
                         return Err(Error::ConnectionTimeout(ConnectionTimeoutError(
-                            e.to_string(),
+                            format_reqwest_error(&e),
                         )));
                     }
                     if retries_remaining == 0 {
                         return Err(Error::Connection(ConnectionError {
-                            message: e.to_string(),
+                            message: format_reqwest_error(&e),
                             source: Some(Box::new(e)),
                         }));
                     }
@@ -671,6 +711,28 @@ fn header_map_from_reqwest(headers: &reqwest::header::HeaderMap) -> HeaderMap {
         }
     }
     map
+}
+
+fn build_http_client(timeout: Duration) -> Result<HttpClient, Error> {
+    HttpClient::builder().timeout(timeout).build().map_err(|e| {
+        Error::Connection(ConnectionError {
+            message: format_reqwest_error(&e),
+            source: Some(Box::new(e)),
+        })
+    })
+}
+
+fn format_reqwest_error(error: &reqwest::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && parts.last().map(String::as_str) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
 }
 
 fn urlencoding_encode(s: &str) -> String {

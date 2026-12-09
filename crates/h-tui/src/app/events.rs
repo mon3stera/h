@@ -15,6 +15,8 @@ impl App {
         match &event {
             AgentViewEvent::TurnStart => {
                 self.started = Some(Instant::now());
+                self.turn_number = self.turn_number.wrapping_add(1);
+                self.turn_start_unit = self.state.units.len();
                 // Each turn opens with the whole word plain before the gray
                 // wave starts moving through it.
                 self.chase = 0;
@@ -34,11 +36,16 @@ impl App {
                 }
             }
             AgentViewEvent::SessionStarted => {
+                self.tabs.close_subagent_tabs();
                 self.started = None;
                 self.asking = None;
                 self.pending_command = None;
                 self.input.reset();
                 self.command_menu.reset();
+                self.transcript.pin();
+            }
+            AgentViewEvent::SessionForked { .. } => {
+                self.tabs.close_subagent_tabs();
                 self.transcript.pin();
             }
             AgentViewEvent::CommandFinished(command) if self.pending_command == Some(*command) => {

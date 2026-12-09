@@ -1,10 +1,53 @@
+use std::sync::Arc;
+
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{ToolCall, ToolCallId, ToolCallOutcome, ToolCallResult};
 
+/// Live progress reported by a running tool before it completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolProgress {
+    /// Rolling stdout/stderr tail captured while a command is still running.
+    Output {
+        content: String,
+        omitted_lines: usize,
+    },
+}
+
+/// Callback handle passed into tools that support streaming progress updates.
+///
+/// Updates are dispatched synchronously on the caller's task so dropping a
+/// cancelled tool future immediately stops further running events.
+#[derive(Clone, Default)]
+pub struct ToolProgressReporter {
+    callback: Option<Arc<dyn Fn(ToolProgress) + Send + Sync>>,
+}
+
+impl ToolProgressReporter {
+    pub fn new(callback: impl Fn(ToolProgress) + Send + Sync + 'static) -> Self {
+        Self {
+            callback: Some(Arc::new(callback)),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self { callback: None }
+    }
+
+    pub fn report(&self, update: ToolProgress) {
+        if let Some(callback) = &self.callback {
+            callback(update);
+        }
+    }
+}
+
 pub trait Presenter: Send + Sync {
     fn running(&self, call: &ToolCall) -> Presentation;
+
+    fn progress(&self, call: &ToolCall, _update: &ToolProgress) -> Presentation {
+        self.running(call)
+    }
 
     fn completed(&self, call: &ToolCall, result: &ToolCallResult) -> Presentation;
 }
@@ -70,6 +113,16 @@ pub enum DisplayBlock {
         content: String,
         truncated_lines: usize,
     },
+    /// An image rendered inline in the terminal transcript (e.g. via Kitty
+    /// graphics protocol in Ghostty, with half-block fallback).
+    Image {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        width: u32,
+        height: u32,
+        max_rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,7 +132,13 @@ pub struct Presentation {
     pub label: String,
     pub target: Option<String>,
     pub status: ToolCallStatus,
+    /// Blocks always shown in both compact and verbose views (summaries,
+    /// failures, live streaming previews while running).
     pub blocks: Vec<DisplayBlock>,
+    /// Additional blocks revealed only in verbose mode (diffs, full command
+    /// output, file/search previews, raw parameters/results).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_blocks: Vec<DisplayBlock>,
 }
 
 pub struct DefaultPresenter;
@@ -232,6 +291,7 @@ fn default_presentation(
     call: &ToolCall,
     status: ToolCallStatus,
     blocks: Vec<DisplayBlock>,
+    detail_blocks: Vec<DisplayBlock>,
 ) -> Presentation {
     Presentation {
         call_id: call.id.clone(),
@@ -240,6 +300,7 @@ fn default_presentation(
         target: None,
         status,
         blocks,
+        detail_blocks,
     }
 }
 
@@ -248,17 +309,27 @@ impl Presenter for DefaultPresenter {
         default_presentation(
             call,
             ToolCallStatus::Running,
+            Vec::new(),
             vec![value_to_display_block(&call.arguments, "No arguments")],
         )
     }
 
     fn completed(&self, call: &ToolCall, result: &ToolCallResult) -> Presentation {
         match &result.outcome {
-            ToolCallOutcome::Success(output) => default_presentation(
-                call,
-                ToolCallStatus::Succeeded,
-                vec![value_to_display_block(output, "Completed")],
-            ),
+            ToolCallOutcome::Success(output) => {
+                let detail = value_to_display_block(output, "Completed");
+                let detail_blocks = match detail {
+                    DisplayBlock::Summary(ref summary) if summary == "Completed" => Vec::new(),
+                    block => vec![block],
+                };
+
+                default_presentation(
+                    call,
+                    ToolCallStatus::Succeeded,
+                    vec![DisplayBlock::Summary("Completed".to_owned())],
+                    detail_blocks,
+                )
+            }
             ToolCallOutcome::Failure { message } => {
                 let message = truncate_chars(message, MAX_ERROR_CHARS);
 
@@ -266,6 +337,7 @@ impl Presenter for DefaultPresenter {
                     call,
                     ToolCallStatus::Failed { message },
                     vec![DisplayBlock::Summary("Tool execution failed".to_owned())],
+                    Vec::new(),
                 )
             }
         }
