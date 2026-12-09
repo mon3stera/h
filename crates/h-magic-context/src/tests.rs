@@ -1343,3 +1343,14 @@ fn snapshot_never_splits_parallel_tool_batch_and_projector_guards_orphaned_resul
         Message::User(u) if u.text().contains("[§6§ tool output (call compacted)]")
     )));
 }
+
+#[test]
+fn dreamer_defaults_to_100_max_turns_and_enforces_strict_admission_rules() {
+    use crate::{config::DreamerConfig, dreamer::DREAMER_SYSTEM_PROMPT};
+
+    assert_eq!(DreamerConfig::default().max_turns, 100);
+    assert!(DREAMER_SYSTEM_PROMPT.contains("High Re-discovery Cost"));
+    assert!(DREAMER_SYSTEM_PROMPT.contains("One Memory, One Topic"));
+    assert!(DREAMER_SYSTEM_PROMPT.contains("No Volatile Details"));
+    assert!(DREAMER_SYSTEM_PROMPT.contains("ZERO PROMOTIONS IS NORMAL"));
+}

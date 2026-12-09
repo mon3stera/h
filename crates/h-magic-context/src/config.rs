@@ -204,5 +204,5 @@ fn default_dreamer_idle_minutes() -> u64 {
 }
 
 fn default_dreamer_max_turns() -> usize {
-    20
+    100
 }

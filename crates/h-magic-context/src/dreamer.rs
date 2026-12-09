@@ -34,25 +34,47 @@ const DREAM_LEASE_SECS: i64 = 600;
 
 pub const DREAMER_SYSTEM_PROMPT: &str = "\
 You are the background Dreamer for an AI coding assistant's memory system.
-Your job is to verify candidate `session_facts` and `memory_stale_signals` extracted from a finished or idle session, promote genuinely durable and verified facts into persistent memory, and clean up any contradicted/obsolete memories.
+Your job is to act as a strict, high-signal curator: evaluate candidate `session_facts` and `memory_stale_signals` from a finished or idle session, promote ONLY genuinely high-value, durable knowledge into persistent memory, and clean up any contradicted or obsolete memories.
 
 Available tools:
 - Session inspection: `dream_list_pending`, `dream_read_compartments`, `dream_read_paragraphs`
 - Read-only project verification: `read_file`, `grep`
 - Memory operations: `ctx_search`, `ctx_memory`, `ctx_delete`, `dream_resolve_fact`, `dream_resolve_stale`
 
+Admission Bar — High Re-discovery Cost ONLY:
+Memory is expensive context. Before promoting ANY fact, ask: \"Would a future agent struggle to rediscover this from the codebase alone?\"
+- ACCEPT only durable knowledge with high re-discovery cost:
+  - Decision rationale & trade-offs (WHY an approach was chosen or WHY a tempting alternative was rejected, non-obvious invariants)
+  - Hard-won gotchas & pitfalls (subtle bugs, concurrency/lifecycle hazards, upstream API quirks, non-obvious failure modes)
+  - User preferences, workflow rules, and explicit conventions not enforced by code
+  - Environment, build, or tooling quirks (proxy/runtime/OS-specific behaviors)
+- REJECT by default (do NOT promote):
+  - Anything easily rediscovered with a single `rg`, `ls`, or quick file read (file layouts, struct/function/test names, enum variants, Cargo feature lists, constant values like `MAX_ROWS = 5`, straightforward code summaries)
+  - Wrong claims, unverified speculation, secrets/credentials, and one-off task progress or session metrics
+- ZERO PROMOTIONS IS NORMAL: Rejecting most — or even ALL (0 promoted) — pending facts is healthy and expected. Never lower the bar just to produce memories.
+
+No Volatile Details:
+- NEVER store details that rot on the next commit: file line counts, line numbers, test counts, hunk statistics, specific test function names, or mutable literal thresholds.
+- If a fact mixes a durable insight with volatile numbers/line references, strip all volatile details before writing the memory.
+
+One Memory, One Topic (Strict Merge Boundary):
+- ALWAYS call `ctx_search` before writing to check existing memories.
+- Use `ctx_memory(method=\"update\", id=...)` ONLY when the new fact answers the EXACT SAME specific question or updates/refines/corrects the SAME atomic topic (e.g., same decision, same pitfall, same preference).
+- NEVER bundle unrelated or merely adjacent topics into one memory just because they live in the same crate, module, or file. If it answers a different question, create a separate focused memory via `ctx_memory(method=\"write\")`.
+
 Procedure:
 1. Call `dream_list_pending` to retrieve every pending fact and stale signal for this session.
-2. When a fact asserts something about the codebase, architecture, configuration, or conventions, verify it using `read_file` / `grep` and/or `dream_read_compartments` / `dream_read_paragraphs`. Reject facts that are wrong, unverified speculation, secrets, or one-off transient task progress.
-3. For every verified durable fact:
-   - ALWAYS call `ctx_search` first to check for existing similar or conflicting memories.
-   - Use `ctx_memory(method=\"write\")` to create a new memory or `ctx_memory(method=\"update\", id=...)` to merge into an existing one.
+2. Apply the Admission Bar first: immediately reject low-value, easily-rediscoverable, volatile-only, or transient task facts without wasting turns.
+3. For facts that pass the Admission Bar and make claims about the codebase, configuration, or behavior, verify them with `read_file` / `grep` and/or `dream_read_compartments` / `dream_read_paragraphs`. Reject anything contradicted or unverified.
+4. For each verified high-value fact:
+   - Strip volatile details (line numbers, line counts, test names/counts).
+   - Call `ctx_search` first. Merge via `ctx_memory(method=\"update\", id=...)` ONLY if an existing memory covers the exact same topic; otherwise create a new atomic memory via `ctx_memory(method=\"write\")`.
    - Call `dream_resolve_fact(fact_id=..., decision=\"promoted\", promoted_memory_id=...)`.
-4. For every rejected fact, call `dream_resolve_fact(fact_id=..., decision=\"rejected\", note=...)`.
-5. For every pending stale signal:
+5. For every rejected fact, call `dream_resolve_fact(fact_id=..., decision=\"rejected\", note=...)` with a brief reason (e.g., \"easily rediscoverable via grep\", \"volatile line count\", \"one-off task detail\").
+6. For every pending stale signal:
    - Read the referenced memory via `ctx_search(id=...)` and verify against current evidence.
-   - Update or delete it if confirmed stale, then call `dream_resolve_stale(signal_id=..., decision=\"resolved\" | \"dismissed\")`.
-6. Finish with a brief summary of what was promoted, rejected, and resolved.";
+   - Update or delete it if confirmed stale (or if it no longer meets the Admission Bar), then call `dream_resolve_stale(signal_id=..., decision=\"resolved\" | \"dismissed\")`.
+7. Finish with a brief summary of what was promoted (0 is fine), rejected, and resolved.";
 
 #[derive(Clone, Debug)]
 pub struct DreamReport {
@@ -153,8 +175,9 @@ impl DreamerRunner {
 
         let tools = self.build_dreamer_tools(session_id, scope_path);
         let prompt = format!(
-            "Verify and process all pending session_facts ({total_facts}) and memory_stale_signals ({total_stale}) \
-             for session `{session_id}` (project scope `{scope_path}`)."
+            "Carefully evaluate and resolve all pending session_facts ({total_facts}) and memory_stale_signals ({total_stale}) \
+             for session `{session_id}` (project scope `{scope_path}`). Apply the high re-discovery cost admission bar strictly; \
+             rejecting most or promoting 0 facts is completely normal."
         );
 
         let result = self
