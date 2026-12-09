@@ -7,13 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 ### Added
 
 - **`h-magic-context` plugin**: replaces the legacy Markdown `h-memory` crate
   with a pure `chorda` plugin backed by SQLite (`~/.h/h.db`, WAL mode):
-  - Monotonic session paragraph numbers (`§N§`) with `ctx_reduce` (folded
-    tombstones + tool-pair preservation, excluded from organizer input) and
-    `ctx_expand` (verbatim recovery from SQLite).
+  - Monotonic session paragraph numbers (`§N§`) with `ctx_reduce` (omits
+    reduced paragraphs from Organizer input without changing the live context)
+    and `ctx_expand` (verbatim recovery from SQLite).
   - Asynchronous Compartment compaction (65% background Organizer emitting
     validated `ORGANIZER_CONTRACT` XML with up to 6 continuity reference
     compartments ≤ 1,800 chars each; 80% seamless swap-in keeping the tail;
@@ -28,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     tools) verifying and promoting `session_facts` and resolving stale
     memories, triggered via idle timer, startup sweep with SQLite lease lock,
     `/dream`, or `h dream`.
+- **Background subagents**: start independent agents with explicit tool
+  access, track progress, wait for results, or send follow-up work without
+  losing their context. The TUI shows their status and recent activity.
+- **On-demand tools**: use `tool_expand` to load rarely used tool schemas
+  when needed instead of sending them on every request.
+- **Runtime reasoning effort**: use `/effort` to change thinking effort
+  without restarting the session.
+- **Richer tool output**: long-running tools stream progress, tool results
+  can carry images, and `Ctrl+O` switches between compact and verbose views.
 - **Dedicated compaction model**: profiles may set `compact_model` so context
   compaction runs on a different model (typically a cheaper or faster one)
   instead of always using the conversation `model`; it falls back to `model`
@@ -43,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `chorda` plugins over `PromptSink` so prompt-cache prefixes stay
   deterministic across concurrent startup; and the legacy
   `Agent::with_internal_tools` entry point has been removed.
+- **Stricter memory curation**: Dreamer promotes only durable knowledge
+  that would be hard to rediscover, and avoids merging unrelated topics.
+  The default Dreamer turn limit rises from 20 to 100.
 - **Unlimited turn rounds**: a turn no longer stops after 100 provider
   requests; long agentic runs with many tool calls can continue as long as
   they make progress. The previous runaway backstop is removed.
@@ -84,6 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenAI-compatible gateway responses**: tolerate missing metadata in
+  streamed responses and missing output-text annotations during compaction.
 - **Pipeline extension points in `AgentLoopPlugin`**: `AgentLoopPlugin` now
   attaches its kernel context to `Agent`, so `AgentPreRequest`,
   `AgentToolGate`, and `AgentPostStep` middlewares registered by sibling
