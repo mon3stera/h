@@ -210,6 +210,8 @@ Inside the TUI:
   and after compaction. Each percentage is a share of the estimated context
   in use, not of the model's full window. These estimates can differ from the
   context total anchored to provider usage in the footer.
+- The turn indicator alternates between `h-ing...` and `Thinking...`, and
+  describes active tool use with `Exploring...`, `Editing...`, or `Running...`.
 - `Esc` cancels the active turn.
 - `Ctrl+C` exits the application.
 - `/clear` archives the current context and starts a new session.

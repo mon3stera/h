@@ -362,7 +362,10 @@ fn collapsible_group_kind(presentation: &Presentation) -> Option<ToolGroupKind> 
         return None;
     }
 
-    let name = presentation.name.as_str();
+    tool_group_kind(&presentation.name)
+}
+
+pub(crate) fn tool_group_kind(name: &str) -> Option<ToolGroupKind> {
     if EXPLORATORY_TOOLS.contains(&name) {
         Some(ToolGroupKind::Explore)
     } else if EDITING_TOOLS.contains(&name) {

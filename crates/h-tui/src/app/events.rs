@@ -15,6 +15,8 @@ impl App {
         match &event {
             AgentViewEvent::TurnStart => {
                 self.started = Some(Instant::now());
+                self.turn_number = self.turn_number.wrapping_add(1);
+                self.turn_start_unit = self.state.units.len();
                 // Each turn opens with the whole word plain before the gray
                 // wave starts moving through it.
                 self.chase = 0;

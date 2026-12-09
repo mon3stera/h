@@ -134,9 +134,10 @@ struct App {
     /// for it, because nothing else can move until the question is settled.
     asking: Option<Asking>,
     spinner: usize,
-    /// Where the gray wave sits in the spinner word: one character turns gray
-    /// at a time, left to right, then the whole word is plain again.
+    /// Animation frame relative to the start of the main turn.
     chase: usize,
+    turn_number: usize,
+    turn_start_unit: usize,
     /// The transcript's height on the last draw, so scroll keys know the page
     /// size before the next one.
     viewport: u16,
